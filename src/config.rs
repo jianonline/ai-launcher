@@ -312,18 +312,54 @@ impl Config {
 }
 
 /// 损坏的 JSON 配置文件在回落默认值之前先保留一份 `.corrupt.<ts>` 备份，防止下次保存永久抹掉原内容。
+/// 与最新已有备份内容一致时跳过重复写入，并最多保留 5 份旧备份避免每次启动无限膨胀。
 pub fn backup_corrupt_file(path: &std::path::Path) {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let Ok(contents) = std::fs::read(path) else {
+        return;
+    };
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("data");
-    let bak = path.with_file_name(format!("{}.corrupt.{}", name, ts));
-    if let Ok(contents) = std::fs::read(path) {
-        let _ = atomic_write_private(&bak, &contents);
+    let prefix = format!("{}.corrupt.", name);
+    let mut existing: Vec<(String, std::path::PathBuf)> = Vec::new();
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if fname.starts_with(&prefix) {
+                    existing.push((fname, ent.path()));
+                }
+            }
+        }
+    }
+    existing.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((_, latest)) = existing.last() {
+        if std::fs::read(latest).ok().as_deref() == Some(contents.as_slice()) {
+            return;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bak = path.with_file_name(format!("{}{}", prefix, ts));
+    if atomic_write_private(&bak, &contents).is_ok() {
+        existing.push((format!("{}{}", prefix, ts), bak));
+        existing.sort_by(|a, b| a.0.cmp(&b.0));
+        existing.dedup_by(|a, b| a.0 == b.0);
+        const MAX_CORRUPT_BACKUPS: usize = 5;
+        if existing.len() > MAX_CORRUPT_BACKUPS {
+            let drop_n = existing.len() - MAX_CORRUPT_BACKUPS;
+            for (_, old_path) in existing.drain(..drop_n) {
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
     }
 }
 
@@ -424,26 +460,35 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
         match rename_res {
             Ok(()) => return Ok(()),
             Err(e) => {
-                // Windows 上目标被杀软短暂占用时 MoveFileExW 仍可能失败：退避重试，并在必要时回退备份替换
-                if path.exists() {
-                    let bak = path
-                        .with_file_name(format!(".{}.{}.{}.bak", name, std::process::id(), seq));
-                    let _ = std::fs::remove_file(&bak);
-                    if std::fs::rename(path, &bak).is_ok() {
-                        match std::fs::rename(&tmp, path) {
-                            Ok(()) => {
-                                let _ = std::fs::remove_file(&bak);
-                                return Ok(());
-                            }
-                            Err(e2) => {
-                                let _ = std::fs::rename(&bak, path);
-                                last_err = Some(e2);
-                                continue;
-                            }
-                        }
-                    }
-                }
                 last_err = Some(e);
+            }
+        }
+    }
+    // 全部原子替换重试失败后，仅在非只读拒绝时走最后兜底的备份替换，并在回滚失败时明确提示备份路径
+    #[cfg(target_os = "windows")]
+    if path.exists()
+        && !last_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        let bak = path.with_file_name(format!(".{}.{}.{}.bak", name, std::process::id(), seq));
+        let _ = std::fs::remove_file(&bak);
+        if std::fs::rename(path, &bak).is_ok() {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&bak);
+                    return Ok(());
+                }
+                Err(e2) => {
+                    if let Err(rb_err) = std::fs::rename(&bak, path) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(std::io::Error::other(format!(
+                            "atomic replace failed ({e2}) and rollback failed ({rb_err}); original preserved at {}",
+                            bak.display()
+                        )));
+                    }
+                    last_err = Some(e2);
+                }
             }
         }
     }
@@ -1216,6 +1261,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"v":1}"#);
         atomic_write_private(&target, br#"{"v":2}"#).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"v":2}"#);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_backup_corrupt_file_deduplicates_identical_contents() {
+        let td = std::env::temp_dir().join(format!("ai_cfg_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let target = td.join("models.json");
+        std::fs::write(&target, b"{bad json").unwrap();
+        backup_corrupt_file(&target);
+        backup_corrupt_file(&target);
+        let count = std::fs::read_dir(&td)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("models.json.corrupt."))
+            .count();
+        assert_eq!(count, 1, "相同损坏内容不得重复生成多个备份");
         let _ = std::fs::remove_dir_all(&td);
     }
 }

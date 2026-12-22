@@ -1247,20 +1247,35 @@ impl App {
                 candidate.shard = candidate.shard.trim().to_string();
                 let nmmproj = self.edit_mmproj.trim().to_string();
                 if !mut_busy && (candidate != m.params || nmmproj != m.mmproj) {
-                    if !script::valid_api_key(&candidate.api_key) {
+                    let cd_max_s = candidate.cache_disk_max_size.trim();
+                    let cd_max_ok = cd_max_s.is_empty()
+                        || cd_max_s.parse::<i64>().is_ok_and(|n| n == -1 || n > 0);
+                    let cd_min_s = candidate.cache_disk_min_tokens.trim();
+                    let cd_min_ok = cd_min_s.is_empty() || cd_min_s.parse::<u64>().is_ok();
+                    let key_ok = script::valid_api_key(&candidate.api_key);
+                    if !key_ok {
+                        candidate.api_key = m.params.api_key.clone();
                         if dirty {
-                            self.m_edit.api_key = m.params.api_key.clone();
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         }
-                    } else if self.autosave_ready(ui.ctx()) {
+                    }
+                    if !cd_max_ok {
+                        candidate.cache_disk_max_size = m.params.cache_disk_max_size.clone();
+                    }
+                    if !cd_min_ok {
+                        candidate.cache_disk_min_tokens = m.params.cache_disk_min_tokens.clone();
+                    }
+                    if (candidate != m.params || nmmproj != m.mmproj) && self.autosave_ready(ui.ctx()) {
                         if let Some(idx) =
                             self.model_store.models.iter().position(|x| x.name == m.name)
                         {
                             let prev = self.model_store.models[idx].clone();
                             let old_mmproj = prev.mmproj.clone();
                             let old_shard = prev.params.shard.clone();
+                            let old_cdisk = prev.params.cache_disk.clone();
                             let new_mmproj = nmmproj.clone();
                             let new_shard = candidate.shard.clone();
+                            let new_cdisk = candidate.cache_disk.clone();
                             let entry = &mut self.model_store.models[idx];
                             entry.params = candidate;
                             entry.mmproj = nmmproj;
@@ -1270,7 +1285,9 @@ impl App {
                             let saved_params = entry.params.clone();
                             let saved_mmproj = entry.mmproj.clone();
                             if self.save_models() {
-                                self.m_edit = saved_params;
+                                if key_ok && cd_max_ok && cd_min_ok {
+                                    self.m_edit = saved_params;
+                                }
                                 self.edit_mmproj = saved_mmproj;
                                 if old_mmproj != new_mmproj {
                                     invalidate_file_exists_cache(&old_mmproj);
@@ -1279,6 +1296,10 @@ impl App {
                                 if old_shard != new_shard {
                                     invalidate_file_exists_cache(&old_shard);
                                     invalidate_file_exists_cache(&new_shard);
+                                }
+                                if old_cdisk != new_cdisk {
+                                    invalidate_file_exists_cache(&old_cdisk);
+                                    invalidate_file_exists_cache(&new_cdisk);
                                 }
                                 self.sync_router();
                             } else {

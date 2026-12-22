@@ -36,7 +36,11 @@ pub fn strata_run_config_path(content: &str, script_dir: &Path) -> Option<PathBu
                 continue;
             }
             let expanded = expand_script_vars(raw, content, Some(script_dir));
-            if expanded.is_empty() || !expanded.to_ascii_lowercase().ends_with(".json") {
+            if expanded.is_empty()
+                || expanded.contains('%')
+                || expanded.contains('$')
+                || !expanded.to_ascii_lowercase().ends_with(".json")
+            {
                 continue;
             }
             let p = Path::new(&expanded);
@@ -2334,25 +2338,71 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
         Some(canonical_str(&cand))
     };
 
-    // 1. 命令行开关：--config（.json 允许相对路径直接转绝对）、-m / --model / --model-path / --mmproj（仅目标存在时转绝对）
+    // 1. 命令行开关：--config（.json 允许相对路径直接转绝对）、-m / --model / --model-path / --mmproj / --model-draft 等（仅目标存在时转绝对）
     let mut flag_targets: Vec<(&[&str], bool)> = vec![
         (&["--config"], false),
         (&["--model-path", "--model", "-m"], true),
         (&["--mmproj"], true),
+        (&["--vision"], true),
+        (&["--model-draft", "-md", "--draft-model"], true),
         (&["--shard"], true),
         (&["--ple-gguf"], true),
         (&["--ngram"], true),
         (&["--dflash"], true),
-        (&["--mtp"], true),
+        (&["--mtp", "--mtp-gguf", "--mtp-dir"], true),
+        (&["--dmtp5"], true),
+        (&["--spec-pack"], true),
+        (&["--lora", "--lora-scaled"], true),
+        (&["--control-vector", "--control-vector-scaled"], true),
+        (&["--chat-template-file"], true),
+        (&["--grammar-file"], true),
+        (&["--slot-save-path"], true),
+        (&["--cache-disk", "-cdisk"], true),
+        (&["--tokenizer"], true),
+        (&["--vocoder"], true),
+        (&["--ssl-key-file", "--ssl-cert-file"], true),
+        (&["--api-key-file"], true),
+        (&["--log-file"], true),
+        (&["--models-dir", "--models-preset"], true),
+        (&["--media-path"], true),
+        (&["--path"], true),
         (&["--expert-profile"], true),
         (&["--pack"], true),
         (&["--native"], true),
         (&["--native-dense-gguf"], true),
     ];
+    let format_abs_cli = |abs: &str, force_quote: bool| -> String {
+        let needs_quote = force_quote
+            || abs.contains(char::is_whitespace)
+            || abs.chars().any(|c| matches!(c, '&' | '|' | '^' | '%' | '!' | '(' | ')' | ',' | ';' | '='));
+        if !needs_quote {
+            return abs.to_string();
+        }
+        // Windows 命令行中末尾 `\` 紧接 `"` 会转义闭合引号，需成对加倍
+        let trail_bs = abs.chars().rev().take_while(|&c| c == '\\').count();
+        let mut out_q = String::with_capacity(abs.len() + trail_bs + 4);
+        out_q.push('"');
+        out_q.push_str(abs);
+        for _ in 0..trail_bs {
+            out_q.push('\\');
+        }
+        out_q.push('"');
+        out_q
+    };
+    let is_non_exec_line = |line: &str| -> bool {
+        let low = line.trim_start().to_ascii_lowercase();
+        is_script_comment(line)
+            || is_var_assign_line(line)
+            || low.starts_with("echo ")
+            || low.starts_with("echo\t")
+            || low.starts_with("echo.")
+            || low.starts_with("title ")
+            || low.starts_with("printf ")
+    };
     for (aliases, require_exists) in flag_targets.drain(..) {
-        let mut found_raw: Option<String> = None;
-        'scan: for line in out.lines() {
-            if is_script_comment(line) || is_var_assign_line(line) {
+        let mut seen_raw: Vec<String> = Vec::new();
+        for line in out.lines() {
+            if is_non_exec_line(line) {
                 continue;
             }
             let toks = split_cmd_tokens(line);
@@ -2365,26 +2415,85 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
                     } else {
                         continue;
                     };
-                    if !cand.is_empty() && !cand.starts_with('-') {
-                        found_raw = Some(cand.to_string());
-                        break 'scan;
+                    if cand.is_empty() || cand.starts_with('-') {
+                        continue;
+                    }
+                    if aliases[0] == "--vision" && is_vision_mode_keyword(cand) {
+                        continue;
+                    }
+                    if aliases[0] == "--config" && !cand.to_ascii_lowercase().ends_with(".json") {
+                        continue;
+                    }
+                    if !seen_raw.iter().any(|x| x == cand) {
+                        seen_raw.push(cand.to_string());
                     }
                 }
             }
         }
-        if let Some(raw_val) = found_raw {
-            if aliases[0] == "--config" && !raw_val.to_ascii_lowercase().ends_with(".json") {
-                continue;
-            }
+        for raw_val in seen_raw {
             if let Some(abs) = resolve_if_relative(&raw_val, require_exists) {
-                let formatted = if abs.contains(char::is_whitespace) || aliases[0] == "--config" {
-                    format!("\"{}\"", abs)
-                } else {
-                    abs
-                };
-                let (next, hit) = replace_flag_non_comment(&out, aliases, &formatted);
-                if hit {
-                    out = next;
+                let formatted = format_abs_cli(&abs, aliases[0] == "--config");
+                // 逐行精准替换「该 alias 后紧跟该 raw_val」的匹配，避免多个 --lora/--control-vector 串位覆盖
+                let raw_esc = regex::escape(&raw_val);
+                let alias_res: Vec<regex::Regex> = aliases
+                    .iter()
+                    .filter_map(|f| {
+                        let f_esc = regex::escape(f);
+                        regex::Regex::new(&format!(
+                            r#"(?P<lead>^|\s)(?:"(?P<qf>{})(?P<qsep>\s*=\s*){}"|(?P<uf>{})(?P<usep>\s*=\s*|\s+)(?:"{}"|'{}'|{}))(?P<trail>\s|$)"#,
+                            f_esc, raw_esc, f_esc, raw_esc, raw_esc, raw_esc
+                        ))
+                        .ok()
+                    })
+                    .collect();
+                let crlf_f = out.contains("\r\n");
+                let nl_f = if crlf_f { "\r\n" } else { "\n" };
+                let trail_f = out.ends_with('\n');
+                let mut changed_f = false;
+                let mut lines_f: Vec<String> = Vec::new();
+                for raw_line in out.lines() {
+                    let line = raw_line.trim_end_matches('\r');
+                    if !is_non_exec_line(line) && line.contains(&raw_val) {
+                        let mut cur = line.to_string();
+                        let mut line_hit = false;
+                        for re in &alias_res {
+                            let next = re
+                                .replace_all(&cur, |caps: &regex::Captures| {
+                                    let lead = caps.name("lead").map(|m| m.as_str()).unwrap_or("");
+                                    let flag = caps
+                                        .name("qf")
+                                        .or_else(|| caps.name("uf"))
+                                        .map(|m| m.as_str())
+                                        .unwrap_or(aliases[0]);
+                                    let sep = caps
+                                        .name("qsep")
+                                        .or_else(|| caps.name("usep"))
+                                        .map(|m| m.as_str())
+                                        .unwrap_or(" ");
+                                    let trail =
+                                        caps.name("trail").map(|m| m.as_str()).unwrap_or("");
+                                    let out_sep = if sep.contains('=') { "=" } else { " " };
+                                    format!("{}{}{}{}{}", lead, flag, out_sep, formatted, trail)
+                                })
+                                .into_owned();
+                            if next != cur {
+                                cur = next;
+                                line_hit = true;
+                            }
+                        }
+                        if line_hit {
+                            lines_f.push(cur);
+                            changed_f = true;
+                            continue;
+                        }
+                    }
+                    lines_f.push(line.to_string());
+                }
+                if changed_f {
+                    out = lines_f.join(nl_f);
+                    if trail_f {
+                        out.push_str(nl_f);
+                    }
                 }
             }
         }
@@ -2415,9 +2524,80 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
             {
                 replaced_line = Some(format!("cd \"{}\"", abs_src_dir));
             }
-            // 2b. 变量赋值行：MODEL / MMPROJ / BIN / SERVER / LLAMA_DIR（兼容大小写与 export）
+            // 2b. 变量赋值行：
+            // (i) 任意纯脚本目录变量赋值（如 set "DIR=%~dp0" / DIR="$(dirname "$0")"），避免未列举的新参数引用 %DIR% 时跑偏；
+            // (ii) 常见路径变量 MODEL / MMPROJ / DRAFT / DFLASH / MTP / LORA / BIN / SERVER / LLAMA_DIR 等（兼容大小写与 export）。
             if replaced_line.is_none() {
-                for key in ["MODEL", "MMPROJ", "NGRAM", "SHARD", "PLE", "BIN", "SERVER", "LLAMA_DIR"] {
+                let abs_src_dp0 = format!("{}\\", abs_src_dir.trim_end_matches(['\\', '/']));
+                let is_dp0_rhs = |raw: &str| -> bool {
+                    let v = raw.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+                    matches!(v.as_str(), "%~dp0" | "%~dp0\\" | "%~dp0/")
+                };
+                let is_dirname_rhs = |raw: &str| -> bool {
+                    let v = raw.trim().trim_matches('"').trim_matches('\'');
+                    matches!(
+                        v,
+                        "$(dirname \"$0\")" | "$(dirname -- \"$0\")" | "$(dirname '$0')" | "$(dirname $0)"
+                    )
+                };
+                let is_valid_shell_ident = |s: &str| -> bool {
+                    let mut chars = s.chars();
+                    let Some(first) = chars.next() else {
+                        return false;
+                    };
+                    (first.is_ascii_alphabetic() || first == '_')
+                        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                };
+                if low.starts_with("set ") || low.starts_with("set\t") {
+                    let rest = trimmed[3..].trim();
+                    let quoted = rest.starts_with('"') && rest.ends_with('"');
+                    let inner = rest.trim_matches('"');
+                    if let Some((lhs, val)) = inner.split_once('=') {
+                        let key_lhs = lhs.trim();
+                        if is_valid_shell_ident(key_lhs) && is_dp0_rhs(val) {
+                            replaced_line = Some(if quoted || abs_src_dp0.contains(char::is_whitespace) {
+                                format!("set \"{}={}\"", key_lhs, abs_src_dp0)
+                            } else {
+                                format!("set {}={}", key_lhs, abs_src_dp0)
+                            });
+                        }
+                    }
+                } else {
+                    let (export_pfx, assign_part) = if low.starts_with("export ") || low.starts_with("export\t") {
+                        ("export ", trimmed[6..].trim())
+                    } else {
+                        ("", trimmed)
+                    };
+                    if let Some((lhs, val)) = assign_part.split_once('=') {
+                        let key_lhs = lhs.trim();
+                        if is_valid_shell_ident(key_lhs) && is_dirname_rhs(val) {
+                            replaced_line = Some(format!("{}{}=\"{}\"", export_pfx, key_lhs, abs_src_dir));
+                        }
+                    }
+                }
+            }
+            if replaced_line.is_none() {
+                for key in [
+                    "MODEL",
+                    "MMPROJ",
+                    "DRAFT",
+                    "DRAFT_MODEL",
+                    "DFLASH",
+                    "MTP",
+                    "LORA",
+                    "TOKENIZER",
+                    "SPEC_PACK",
+                    "VOCODER",
+                    "CHAT_TEMPLATE",
+                    "CFG",
+                    "CONFIG",
+                    "NGRAM",
+                    "SHARD",
+                    "PLE",
+                    "BIN",
+                    "SERVER",
+                    "LLAMA_DIR",
+                ] {
                     if low.starts_with("set ") || low.starts_with("set\t") {
                         let rest = trimmed[3..].trim();
                         let quoted = rest.starts_with('"') && rest.ends_with('"');

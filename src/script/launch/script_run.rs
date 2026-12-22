@@ -6,7 +6,10 @@ use super::direct::read_strata_config_api_key;
 /// 去掉 Strata 脚本命令行里原有的 `--api-key <val>` / `--api-key=<val>` / `--no-api-key` 参数。
 /// 注释行不动；保留引号格式、CRLF/LF 与末尾换行。
 pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
-    fn strip_line(line: &str) -> String {
+    let content_is_bat = content.to_ascii_lowercase().contains("@echo off")
+        || content.to_ascii_lowercase().contains("%~dp0")
+        || content.contains("\r\n");
+    fn strip_line(line: &str, is_bat: bool, pending_drop_val: &mut bool) -> String {
         let mut tokens: Vec<(usize, usize, usize, String)> = Vec::new();
         let bytes = line.as_bytes();
         let mut i = 0usize;
@@ -30,7 +33,7 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
                         unquoted.push(b as char);
                     }
                     i += 1;
-                } else if b == b'"' || b == b'\'' {
+                } else if b == b'"' || (!is_bat && b == b'\'') {
                     quote = Some(b);
                     i += 1;
                 } else if b.is_ascii_whitespace() {
@@ -49,6 +52,14 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
 
         let mut drop_flags = vec![false; tokens.len()];
         let mut idx = 0usize;
+        if *pending_drop_val {
+            let nv = tokens[0].3.as_str();
+            if nv != "^" && nv != "\\" {
+                drop_flags[0] = true;
+                idx = 1;
+            }
+            *pending_drop_val = false;
+        }
         while idx < tokens.len() {
             let low = tokens[idx].3.to_ascii_lowercase();
             if low == "--no-api-key" || low.starts_with("--api-key=") {
@@ -57,7 +68,9 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
                 drop_flags[idx] = true;
                 if let Some(next) = tokens.get(idx + 1) {
                     let nv = next.3.as_str();
-                    if !nv.starts_with('-') && nv != "^" && nv != "\\" {
+                    if nv == "^" || nv == "\\" {
+                        *pending_drop_val = true;
+                    } else {
                         drop_flags[idx + 1] = true;
                         idx += 1;
                     }
@@ -98,12 +111,13 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
     let mut out: Vec<String> = Vec::new();
+    let mut pending_drop_val = false;
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
         if is_script_comment_line(line) {
             out.push(line.to_string());
         } else {
-            out.push(strip_line(line));
+            out.push(strip_line(line, content_is_bat, &mut pending_drop_val));
         }
     }
     let mut text = out.join(nl);
@@ -182,16 +196,19 @@ pub(in crate::script) fn rewrite_port_text(content: &str, old: &str, new: &str) 
     // 使用词边界与非数字后缀校验，防止例如 80 误改 8080 或 MY_PORT=8080
     // --port 也认 `"--port" "8080"` 这种逐参数加引号的写法（Strata 导入脚本）。
     let pats = [
-        format!(r#"(?P<pfx>(?:^|[^A-Za-z0-9_])PORT=\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
+        format!(r#"(?i)(?P<pfx>(?:^|[^A-Za-z0-9_-])PORT=["']?){}(?P<sfx>["']?(?:[^0-9]|$))"#, old_esc),
         format!(
-            r#"(?P<pfx>(?:^|[^A-Za-z0-9_])PORT=\"?\$\{{[A-Za-z_][A-Za-z0-9_]*:-){}(?P<sfx>\}}\"?(?:[^0-9]|$))"#,
+            r#"(?i)(?P<pfx>(?:^|[^A-Za-z0-9_-])PORT=["']?\$\{{[A-Za-z_][A-Za-z0-9_]*:-){}(?P<sfx>\}}["']?(?:[^0-9]|$))"#,
             old_esc
         ),
         format!(
             r#"(?P<pfx>(?:^|[\s"'])--port(?:["']?\s*=\s*|["']?\s+["']?)){}(?P<sfx>["']?(?:[^0-9]|$))"#,
             old_esc
         ),
-        format!(r#"(?P<pfx>(?:^|\s)-p\s+\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
+        format!(
+            r#"(?P<pfx>(?:^|[\s"'])-p(?:["']?\s*=\s*|["']?\s+["']?)){}(?P<sfx>["']?(?:[^0-9]|$))"#,
+            old_esc
+        ),
         format!(r#"(?P<pfx>@port\s+){}(?P<sfx>[^0-9]|$)"#, old_esc),
     ];
     let mut out = content.to_string();
@@ -251,11 +268,22 @@ pub(in crate::script) fn make_port_override_script_in(
     } else {
         content
     };
-    let content = if extra_args.to_ascii_lowercase().contains("--api-key") {
+    let has_api_key_extra = parse_extra_args(extra_args).iter().any(|t| {
+        let low = t.to_ascii_lowercase();
+        low == "--api-key" || low.starts_with("--api-key=")
+    });
+    let content = if has_api_key_extra {
         strip_api_key_flags(&content)
     } else {
         content
     };
+    // 防止非 UTF-8（GBK/ANSI）原脚本与含非 ASCII 的 extra_args 拼接出混合编码损坏
+    if !is_utf8 && extra_args.chars().any(|c| (c as u32) > 0xFF) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "非 UTF-8 编码脚本无法安全注入含中文的额外参数，请先将脚本另存为 UTF-8 编码",
+        ));
+    }
     let rewritten = rewrite_port_text(&content, &s.port, new_port);
     let rewritten = inject_extra_args(&rewritten, extra_args);
     // 保持 .lan/ 单层平铺（%~dp0..\xxx-path.bat 才能找到上一级路径文件），
@@ -535,7 +563,10 @@ pub fn start_script_keeping(
                 extra_args.push(' ');
             }
             extra_args.push_str("--api-key ");
-            extra_args.push_str(&k);
+            #[cfg(target_os = "windows")]
+            extra_args.push_str(&bat_quote_arg(&k));
+            #[cfg(not(target_os = "windows"))]
+            extra_args.push_str(&sh_quote_arg(&k));
             strata_effective_key = Some(k);
         } else {
             strata_effective_key = metrics::extract_inline_api_key(&content).or_else(|| {

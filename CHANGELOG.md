@@ -5,6 +5,58 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.12] - 2026-12-22
+
+### 简体中文
+
+#### Bug 修复与深度审计加固 (Bug Fixes & Deep Audit Hardening)
+- **修复导入 llama.cpp 脚本时 `--model-draft` 与 `%DIR%` 未绝对化导致找不到草稿模型 (`src/script/tune/strata_cfg.rs`, `src/ui/panels/bg_results.rs`, `lang/en.json`)**：
+  - 补全 `absolutize_imported_script_paths` 遗漏的路径参数：`--model-draft` / `-md` / `--draft-model`、`-cdisk`、`--mtp-gguf` / `--mtp-dir`、`--dmtp5`、`--spec-pack`、`--lora` / `--lora-scaled`、`--control-vector` / `--control-vector-scaled`、`--chat-template-file`、`--grammar-file`、`--slot-save-path`、`--tokenizer`、`--vocoder`、`--ssl-*-file`、`--api-key-file`、`--log-file`、`--models-dir` / `--models-preset`、`--media-path`、`--path`、`--vision`（跳过模式关键字）。
+  - 支持展开纯脚本目录变量赋值（如 `set "DIR=%~dp0"` / `DIR="$(dirname "$0")"`），校验左值合法标识符以免误伤 `echo "dir=$(dirname "$0")"`；`format_abs_cli` 正确处理尾反斜杠与 cmd 元字符引号。
+  - 按 `(alias, raw_val)` 精准逐行全量替换，解决多个重复 `--lora` / `--control-vector` 串位或漏改问题，并跳过注释/`echo`/`title`/`printf`/赋值行。
+  - `import_script_file` 剥离 UTF-8 BOM；对非 UTF-8（如 GBK）脚本在纯 ASCII 目录下走无损单字节映射绝对化，含非 ASCII 路径时原样导入并提示用户另存 UTF-8；`strata_run_config_path` 拒绝含未展开 `%`/`$` 的路径。
+- **路由与流式代理紧急修复 (`src/router_anthropic.rs`, `src/router.rs`)**：
+  - **修复 `proxy_anthropic_stream` 非 2xx 挂死 600s**：`read_http_body_framed` 仅跳过以 `HTTP/` 开头的状态行（不再无条件 `.skip(1)` 误丢首行 `Content-Length`）；`Content-Length` 提前 EOF 明确报错；`proxy_anthropic_non_stream` 响应头上限收紧至 64 KiB；非 2xx 超限不再吞成空消息；`MAX_SSE_TOOL_CALLS = 128` 改为按去重工具索引计数并限制 `tool_id_to_oa_idx`。
+  - **修复 `Authorization` 非 ASCII UTF-8 panic 与预鉴权 DoS**：`extract_request_api_key` 改用字节切片并支持 HTAB；`constant_time_eq` 避免长度不等提前返回；拆分 `read_http_request_head` / `read_http_request_body`，将 `OPTIONS`、`/health`、`/` 与 `check_inbound_auth` 前移至预留 32 MiB 内存配额与发 `100 Continue` 之前。
+  - 修复 `proxy_to_backend` 的 `1xx` 跳过逻辑跨 `read()` 边界问题；向后端转发前剥离客户端入站 `Authorization` / `X-Api-Key` 以防泄漏路由 Key。
+- **原子写入、损坏备份与查重缓存加固 (`src/config.rs`, `src/main.rs`, `src/ui/panels/tools.rs`, `src/ui/panels/bg_results.rs`)**：
+  - `backup_corrupt_file` 增加最新内容去重与最多保留 5 份上限，避免每次启动无限刷 `.corrupt.<ts>`。
+  - Windows `atomic_write_impl` 先完成全部 `MoveFileExW` 重试再走 `.bak` 兜底，非 `PermissionDenied` 才回退且回滚失败明确返回备份路径。
+  - `lan_share` 路由 Key 自动生成前移到 `save_config()` 落盘前，消除双写盘与吞错；备份导入后补同步 `router_api_key_buf`。
+  - 查重缓存新增 `FlushDigestCacheGuard`（取消/早退也会落盘），加写盘互斥锁串行化 `flush`/`clear`/`invalidate` 并失败重标脏，加载时小写化摘要。
+- **启停、伴生探测、脚本改写与调参 UI 加固 (`src/script/launch/{stop,script_run,direct}.rs`, `src/script/{companions,comfy}.rs`, `src/script/tune/mod.rs`, `src/ui/tune/{llama_script,model_llama}.rs`)**：
+  - Windows 停止正则修复 `strata-q4-lite.exe` 漏杀，为 `CommandLine` 分支补通用运行时 `$_.Name` 限定，补 `serve\.server`、`powershell`/`pwsh` 与 ComfyUI 引号端口；Unix 补 `llama_server` 与 `strata` 边界；收紧 `script_has_stop_handler`。
+  - `script_run.rs` 注入 `--api-key` 按平台加引号，修复 `strip_api_key_flags` 撇号与跨行续行，`rewrite_port_text` 补 `(?i)` / 单引号 / `-p=` / `"-p"`，防止非 UTF-8 脚本混入中文 `extra_args`。
+  - `direct.rs` 端口统一 `normalize_port_token`、`strata_model_preset` 补清洗 `& | ^ % !`、`extra_has_shard` 改用 `parse_extra_args`、`spawn()` 后立即登记 PID/mark（早退清理）消除启停竞态。
+  - `companions.rs` 按 `_` 拆出 `size_tag`/`active_tag` 避免 `35B_A3B` 粘连；`parent/ngram` 改标 `tier = 2` 强制家族/规格校验，同时保留模型目录直属 `mtp-rt-*`。
+  - `comfy.rs` `split_cmd_trailing_suffix` 支持 `&&` / `||` / `|` / `&` 并跳过 `echo`/`title`/`printf`；`tune/mod.rs` 修复 `"--flag=value"` 整段引号替换、变量展开与严格 ASCII `valid_api_key`、特殊字符加引号写入、非执行行跳过、预设剥离 `cache_disk` 与可选字段空值同步清空；`llama_script.rs` / `model_llama.rs` 不再覆写非法输入草稿或静默阻塞其它字段保存，`PickedMmprojForModel` 重选视觉文件时复位 `vision = "off"`。
+- **验证**：`lang/en.json`（2074 键）；`cargo test --locked --bin ai-launcher`（410 passed / 0 failed / 1 ignored）、`cargo clippy --locked --all-targets -- -D warnings` 与 `cargo build --locked --release` 通过。
+
+### English
+
+#### Bug Fixes & Deep Audit Hardening
+- **Fixed missing `--model-draft` / `%DIR%` absolutization on imported llama.cpp scripts (`src/script/tune/strata_cfg.rs`, `src/ui/panels/bg_results.rs`, `lang/en.json`)**:
+  - Added `--model-draft` / `-md` / `--draft-model`, `-cdisk`, `--mtp-gguf` / `--mtp-dir`, `--dmtp5`, `--spec-pack`, `--lora` / `--lora-scaled`, `--control-vector` / `--control-vector-scaled`, `--chat-template-file`, `--grammar-file`, `--slot-save-path`, `--tokenizer`, `--vocoder`, `--ssl-*-file`, `--api-key-file`, `--log-file`, `--models-dir` / `--models-preset`, `--media-path`, `--path`, and `--vision` (skipping mode keywords) to `absolutize_imported_script_paths`.
+  - Expanded standalone script-dir assignments (`set "DIR=%~dp0"`, `DIR="$(dirname "$0")"`) with identifier validation (so `echo "dir=$(dirname "$0")"` is untouched), proper trailing-backslash and cmd metacharacter quoting, and exact per-`(alias, raw_val)` replacement across all lines (fixing multiple `--lora` flags) while skipping comment/echo/assignment lines.
+  - Stripped UTF-8 BOM on import; handled non-UTF-8 (GBK) scripts under ASCII directories losslessly and warned when non-ASCII paths cannot be auto-absolutized; rejected unexpanded `%`/`$` in `strata_run_config_path`.
+- **Router & streaming proxy fixes (`src/router_anthropic.rs`, `src/router.rs`)**:
+  - Fixed a 600s hang on non-2xx `proxy_anthropic_stream` responses by skipping only `HTTP/` status lines in `read_http_body_framed` (instead of blindly `.skip(1)`); rejected truncated `Content-Length` bodies; capped `proxy_anthropic_non_stream` headers at 64 KiB; stopped swallowing oversized non-2xx errors as empty strings; counted `MAX_SSE_TOOL_CALLS = 128` across deduplicated tool indices.
+  - Fixed non-ASCII UTF-8 `Authorization` slicing panic (byte-based check + HTAB support), removed early length return in `constant_time_eq`, split request head/body reading so `OPTIONS`/`/health`/`/` and `check_inbound_auth` run before `100 Continue` and 32 MiB buffer reservation, fixed `1xx` skipping across `read()` boundaries, and stripped inbound `Authorization` / `X-Api-Key` before forwarding to backends.
+- **Atomic writes, corrupt backups & digest cache hardening (`src/config.rs`, `src/main.rs`, `src/ui/panels/tools.rs`, `src/ui/panels/bg_results.rs`)**:
+  - Deduplicated `backup_corrupt_file` against the latest backup and capped retention at 5 copies.
+  - Exhausted Windows `MoveFileExW` retries before falling back to `.bak` rename (skipping fallback on `PermissionDenied` and reporting the `.bak` path on rollback failure).
+  - Generated LAN router API keys inside `save_config()` before writing (single write + surfaced errors) and synced `router_api_key_buf` on backup import.
+  - Added `FlushDigestCacheGuard` so canceled/errored scans still flush computed hashes, serialized `flush`/`clear`/`invalidate` with a write lock, and lowercased loaded cache digests.
+- **Launch, stop, companion detection & tune UI hardening (`src/script/launch/{stop,script_run,direct}.rs`, `src/script/{companions,comfy}.rs`, `src/script/tune/mod.rs`, `src/ui/tune/{llama_script,model_llama}.rs`)**:
+  - Fixed Windows stop regex for multi-hyphen `strata-*` binaries, gated `CommandLine` matches on generic runtimes, added `serve\.server` / `powershell` / `pwsh` / quoted ComfyUI ports, tightened Unix `pkill` boundaries and `llama_server`, and narrowed `script_has_stop_handler`.
+  - Quoted injected `--api-key`, fixed `strip_api_key_flags` apostrophes and line continuations, improved `rewrite_port_text` (`(?i)`, single quotes, `-p=`/`"-p"`), and guarded against mixing UTF-8 `extra_args` into non-UTF-8 scripts.
+  - Normalized ports in `direct.rs`, sanitized `& | ^ % !` in `strata_model_preset`, parsed `extra_has_shard` with `parse_extra_args`, and recorded PID/mark immediately after `spawn()` to close the launch/stop race.
+  - Split underscore-joined `size_tag`/`active_tag` in `companions.rs`, promoted `parent/ngram` to `tier = 2` (keeping direct `mtp-rt-*` child dirs working).
+  - Handled `&&`/`||`/`|`/`&` in `split_cmd_trailing_suffix`, skipped `echo`/`title`/`printf` in `inject_extra_args`/`replace_flag_non_comment`/`insert_llama_flag`/`remove_*_flag_non_comment`, handled whole-quoted `"--flag=value"`, enforced printable ASCII `valid_api_key` with quoting on special chars, expanded `%API_KEY%` on load, stripped `cache_disk` from presets, allowed clearing optional/tristate fields on sync, preserved invalid drafts in tune UIs without blocking other saves, and cleared `vision = "off"` when picking an `mmproj` for a library model.
+- **Verification**: `lang/en.json` (2074 keys); `cargo test --locked --bin ai-launcher` (410 passed / 0 failed / 1 ignored), `cargo clippy --locked --all-targets -- -D warnings`, and `cargo build --locked --release` green.
+
+---
+
 ## [v1.5.11] - 2026-12-22
 
 ### 简体中文

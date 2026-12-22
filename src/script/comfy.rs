@@ -379,7 +379,11 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
                 || tl.contains("serve\\")
                 || tl.contains("serve/")
                 || tl.contains("-m serve"));
-        let is_call = !is_comment && !is_assign && (tl.contains("main.py") || is_strata || is_server_py);
+        let is_echo = {
+            let first = tl.trim_start_matches('@').split_whitespace().next().unwrap_or("");
+            matches!(first, "echo" | "title" | "printf") || tl.trim_start_matches('@').starts_with("echo.")
+        };
+        let is_call = !is_comment && !is_assign && !is_echo && (tl.contains("main.py") || is_strata || is_server_py);
         if is_call {
             let trimmed = line.trim_end();
             // 保留行尾续行符（^ 或 \）和重定向/后台符（>> / > / 2>&1 / &），把参数插在它们前面
@@ -415,12 +419,16 @@ pub(super) fn split_cmd_trailing_suffix(line: &str) -> (&str, &str) {
         } else if b == b'\'' && !in_double {
             in_single = !in_single;
         } else if !in_single && !in_double {
-            // 识别 2>&1 / 1>&2 / &> / >> / > / 单独的后台 &
+            // 识别 2>&1 / 1>&2 / &> / >> / > / && / || / | / &（命令链或后台符）
             let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
             if prev_ws
                 && (b == b'>'
+                    || b == b'|'
                     || (b == b'&'
-                        && (i + 1 == bytes.len() || bytes.get(i + 1) == Some(&b'>'))))
+                        && (i + 1 == bytes.len()
+                            || bytes.get(i + 1) == Some(&b'>')
+                            || bytes.get(i + 1) == Some(&b'&')
+                            || bytes.get(i + 1).is_some_and(|c| c.is_ascii_whitespace()))))
             {
                 redir_pos = Some(i);
                 break;

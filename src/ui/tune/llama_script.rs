@@ -1064,25 +1064,64 @@ impl App {
             && self.autosave_ready(ui.ctx())
             && self.tune_autosave_retry_ready(ui.ctx())
         {
-            if script::valid_api_key(&params_snapshot.api_key) {
-                let prev_saved = self.tune_saved.clone();
+            let cd_max_s = params_snapshot.cache_disk_max_size.trim();
+            let cd_max_ok = cd_max_s.is_empty()
+                || cd_max_s.parse::<i64>().is_ok_and(|n| n == -1 || n > 0);
+            let cd_min_s = params_snapshot.cache_disk_min_tokens.trim();
+            let cd_min_ok = cd_min_s.is_empty() || cd_min_s.parse::<u64>().is_ok();
+            let key_ok = script::valid_api_key(&params_snapshot.api_key);
+            // 校验失败时保留用户输入草稿（不覆写回旧值），仅拦截非法字段落盘
+            let mut to_save = params_snapshot.clone();
+            if !key_ok {
+                to_save.api_key = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.api_key.clone())
+                    .unwrap_or_default();
+                tune_pending_msg = Some((
+                    i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
+                    true,
+                ));
+            }
+            if !cd_max_ok {
+                to_save.cache_disk_max_size = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.cache_disk_max_size.clone())
+                    .unwrap_or_default();
+            }
+            if !cd_min_ok {
+                to_save.cache_disk_min_tokens = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.cache_disk_min_tokens.clone())
+                    .unwrap_or_default();
+            }
+            let prev_saved = self.tune_saved.clone();
+            if prev_saved.as_ref() != Some(&to_save) {
                 let content = s.read_content();
-                let new_content = script::apply_tune(&content, &params_snapshot);
+                let new_content = script::apply_tune(&content, &to_save);
                 if new_content != content {
                     match s.write_content(&new_content) {
                         Ok(_) => {
                             if let Some(prev) = prev_saved {
-                                if prev.mmproj != params_snapshot.mmproj {
+                                if prev.mmproj != to_save.mmproj {
                                     invalidate_file_exists_cache(&prev.mmproj);
-                                    invalidate_file_exists_cache(&params_snapshot.mmproj);
+                                    invalidate_file_exists_cache(&to_save.mmproj);
                                 }
-                                if prev.shard != params_snapshot.shard {
+                                if prev.shard != to_save.shard {
                                     invalidate_file_exists_cache(&prev.shard);
-                                    invalidate_file_exists_cache(&params_snapshot.shard);
+                                    invalidate_file_exists_cache(&to_save.shard);
+                                }
+                                if prev.cache_disk != to_save.cache_disk {
+                                    invalidate_file_exists_cache(&prev.cache_disk);
+                                    invalidate_file_exists_cache(&to_save.cache_disk);
                                 }
                             }
-                            self.tune_params = Some(params_snapshot.clone());
-                            self.tune_saved = Some(params_snapshot);
+                            if key_ok && cd_max_ok && cd_min_ok {
+                                self.tune_params = Some(params_snapshot.clone());
+                            }
+                            self.tune_saved = Some(to_save);
                             self.clear_tune_autosave_retry();
                             invalidate_script_health_cache(&s.path);
                         }
@@ -1093,22 +1132,14 @@ impl App {
                         }
                     }
                 } else {
-                    self.tune_params = Some(params_snapshot.clone());
-                    self.tune_saved = Some(params_snapshot);
+                    if key_ok && cd_max_ok && cd_min_ok {
+                        self.tune_params = Some(params_snapshot.clone());
+                    }
+                    self.tune_saved = Some(to_save);
                     self.clear_tune_autosave_retry();
                 }
             } else {
-                // 校验失败不安排无限 2s 自动重试，以免每 2s 重复弹错并持续唤醒 UI
                 self.clear_tune_autosave_retry();
-                if let Some(prev) = self.tune_saved.clone() {
-                    if let Some(ref mut tp) = self.tune_params {
-                        tp.api_key = prev.api_key;
-                    }
-                }
-                tune_pending_msg = Some((
-                    i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
-                    true,
-                ));
             }
         }
         if let Some((name, tp)) = save_llama_preset {

@@ -1924,6 +1924,29 @@ fn test_absolutize_imported_script_paths_and_convert_strata() {
     assert!(!abs_sh.contains("dirname"), "dirname $0 应展开：{abs_sh}");
     assert!(!abs_sh.contains("./llama-server.exe"), "相对二进制应绝对化：{abs_sh}");
 
+    // 4. set "DIR=%~dp0" 与 --model-draft / -md / --lora 均须绝对化，不留 %~dp0 给 .lan\ 误解析
+    let dflash = td.join("dflash-draft.gguf");
+    std::fs::write(&dflash, b"GGUF").unwrap();
+    let lora = td.join("adapter.gguf");
+    std::fs::write(&lora, b"GGUF").unwrap();
+    let draft_bat = "@echo off\r\nset \"DIR=%~dp0\"\r\nllama-server.exe -m \"%DIR%model.gguf\" --mmproj \"%DIR%mmproj.gguf\" --model-draft \"%DIR%dflash-draft.gguf\" --lora \"%DIR%adapter.gguf\"\r\n";
+    let abs_draft = absolutize_imported_script_paths(draft_bat, &td);
+    assert!(!abs_draft.contains("%~dp0"), "DIR=%~dp0 应展开：{abs_draft}");
+    assert!(!abs_draft.contains("%DIR%"), "--model-draft / --lora 引用 %DIR% 应展开：{abs_draft}");
+    assert!(abs_draft.contains("dflash-draft.gguf") && abs_draft.contains("adapter.gguf"));
+
+    // 5. 多个重复 --lora 均应绝对化，且 echo "dir=$(dirname "$0")" 不得被误判为变量赋值改坏
+    let lora2 = td.join("adapter2.gguf");
+    std::fs::write(&lora2, b"GGUF").unwrap();
+    let multi_sh = "#!/bin/bash\necho \"dir=$(dirname \"$0\")\"\n./llama-server.exe -m model.gguf --lora adapter.gguf --lora adapter2.gguf\n";
+    let abs_multi = absolutize_imported_script_paths(multi_sh, &td);
+    assert!(
+        abs_multi.contains("echo \"dir=$(dirname \"$0\")\""),
+        "echo 行不得被当作赋值改坏：{abs_multi}"
+    );
+    assert!(!abs_multi.contains("--lora adapter.gguf"), "第 1 个 --lora 应绝对化：{abs_multi}");
+    assert!(!abs_multi.contains("--lora adapter2.gguf"), "第 2 个 --lora 应绝对化：{abs_multi}");
+
     let _ = std::fs::remove_dir_all(&td);
 }
 

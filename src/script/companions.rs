@@ -452,6 +452,7 @@ fn extract_identity_fields(text_low: &str) -> ModelIdentity {
         family: detect_family_in_text(text_low),
         ..Default::default()
     };
+    // 量化模式允许内部 `_`（如 q4_k_m / q8_0 / iq4_nl），但参数量标签需按 `_` 切分以免 35B_A3B 粘连丢失校验
     for raw_tok in text_low.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.') {
         let tok = raw_tok.trim_matches(|c: char| c == '.' || c == '_');
         if tok.is_empty() {
@@ -463,12 +464,21 @@ fn extract_identity_fields(text_low: &str) -> ModelIdentity {
             }
             continue;
         }
-        if is_size_b_token(tok, Some('a')) {
-            if id.active_tag.is_none() {
-                id.active_tag = Some(tok.to_string());
+        for sub in tok.split('_') {
+            if sub.is_empty() {
+                continue;
             }
-        } else if is_size_b_token(tok, None) && id.size_tag.is_none() {
-            id.size_tag = Some(tok.to_string());
+            if is_quant_token(sub) {
+                if id.quant_tag.is_none() {
+                    id.quant_tag = Some(sub.to_string());
+                }
+            } else if is_size_b_token(sub, Some('a')) {
+                if id.active_tag.is_none() {
+                    id.active_tag = Some(sub.to_string());
+                }
+            } else if is_size_b_token(sub, None) && id.size_tag.is_none() {
+                id.size_tag = Some(sub.to_string());
+            }
         }
     }
     for tok in text_low.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -699,7 +709,8 @@ fn collect_companion_search_dirs(model_path: &Path, extra_dirs: &[String]) -> Ve
             if p.is_dir() {
                 let key = norm_path_cmp(&p.to_string_lossy());
                 if seen.insert(key) && out.len() < MAX_COMPANION_SCAN_DIRS {
-                    out.push((1, p));
+                    // parent/ngram 与 parent/ngrm 是同级共享目录，须按 tier 2 强制家族/规格校验
+                    out.push((2, p));
                 }
             }
         }
@@ -968,9 +979,15 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
                 || dir.join("dense.bin").is_file()
                 || dir.join("draft_vocab.bin").is_file())
         {
-            if tier <= 1 {
+            let dir_id = extract_dir_identity(&dir);
+            if tier == 0
+                || (tier == 1
+                    && dir.parent().is_some_and(|p| p == model_dir)
+                    && dir_id.family.is_none()
+                    && dir_id.size_tag.is_none())
+            {
                 mtp_dir_cands.push((0, 99, dir_name_low.clone(), dir.display().to_string()));
-            } else if let Some(score) = cross_folder_match_score(&model_id, &extract_dir_identity(&dir)) {
+            } else if let Some(score) = cross_folder_match_score(&model_id, &dir_id) {
                 mtp_dir_cands.push((tier, score, dir_name_low.clone(), dir.display().to_string()));
             }
         }
@@ -1018,8 +1035,8 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
             let raw_ov = raw_stem_overlap(&model_tokens, p);
             let cand_id = extract_path_identity(p, true);
 
-            // tier <= 1 为当前模型目录或其专属子目录（保持兼容历史行为）；tier >= 2 为其它子文件夹（强制模型家族/规格校验）
-            let score = if tier <= 1 {
+            // 仅 tier == 0（模型自身目录）豁免硬冲突；tier >= 1（子目录或兄弟目录）必须通过模型家族/规格校验
+            let score = if tier == 0 {
                 let compat = cross_folder_match_score(&model_id, &cand_id).unwrap_or(0);
                 compat.max(raw_ov)
             } else {
@@ -1028,7 +1045,7 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
                 };
                 compat.max(raw_ov)
             };
-            let tier_b = if tier <= 1 { 0 } else { tier };
+            let tier_b = tier;
 
             if ext == "bin" && tokens.contains(&"expert") && tokens.contains(&"profile") {
                 expert_cands.push((tier_b, score, fname_low, path_str));

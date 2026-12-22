@@ -708,11 +708,10 @@ impl Read for DeadlineTcpReader<'_> {
     }
 }
 
-fn read_full_http_request(
+fn read_http_request_head(
     stream: &mut TcpStream,
     stop: &AtomicBool,
-    inner: &Arc<RouterInner>,
-) -> Option<(ParsedRequestHead, Vec<u8>, RouterBodyPermit)> {
+) -> Option<(ParsedRequestHead, Vec<u8>, Instant)> {
     let deadline = Instant::now() + REQUEST_READ_DEADLINE;
     let mut reader = DeadlineTcpReader { stream, stop, deadline };
     let mut buf = Vec::with_capacity(4096);
@@ -734,6 +733,18 @@ fn read_full_http_request(
     }
     let head_str = std::str::from_utf8(&buf[..header_end]).ok()?;
     let head = parse_http_request_head(head_str)?;
+    let raw_body = buf[header_end + 4..].to_vec();
+    Some((head, raw_body, deadline))
+}
+
+fn read_http_request_body(
+    stream: &mut TcpStream,
+    stop: &AtomicBool,
+    inner: &Arc<RouterInner>,
+    head: &ParsedRequestHead,
+    raw_body: Vec<u8>,
+    deadline: Instant,
+) -> Option<(Vec<u8>, RouterBodyPermit)> {
     if !head.is_chunked && head.content_length > MAX_BODY_BYTES {
         return None;
     }
@@ -741,6 +752,8 @@ fn read_full_http_request(
     if !head.is_chunked && !body_permit.try_reserve(head.content_length) {
         return None;
     }
+    let mut reader = DeadlineTcpReader { stream, stop, deadline };
+    let mut tmp = [0u8; 4096];
     // 兼容 curl / HTTP 客户端发大请求体时的 Expect: 100-continue，避免白卡 1 秒
     let wants_100 = head
         .headers
@@ -750,7 +763,6 @@ fn read_full_http_request(
         let _ = reader.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = reader.stream.flush();
     }
-    let raw_body = buf[header_end + 4..].to_vec();
     if head.is_chunked {
         let raw_limit = (MAX_BODY_BYTES + MAX_HEADER_BYTES) as u64;
         let raw = std::io::Cursor::new(raw_body).chain(&mut reader).take(raw_limit);
@@ -768,7 +780,7 @@ fn read_full_http_request(
             }
             decoded.extend_from_slice(&tmp[..n]);
         }
-        return chunked.is_complete().then_some((head, decoded, body_permit));
+        return chunked.is_complete().then_some((decoded, body_permit));
     }
     let mut raw_body = raw_body;
     while raw_body.len() < head.content_length {
@@ -783,7 +795,7 @@ fn read_full_http_request(
         return None;
     }
     raw_body.truncate(head.content_length);
-    Some((head, raw_body, body_permit))
+    Some((raw_body, body_permit))
 }
 
 /// HTTP/1.1 `Transfer-Encoding: chunked` 解码状态，区分「数据未收完」与「格式非法/超限」。
@@ -1530,12 +1542,12 @@ fn backend_http_ready(port: &str) -> bool {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
     }
     diff == 0
 }
@@ -1544,7 +1556,12 @@ fn extract_request_api_key(headers: &[(String, String)]) -> Option<&str> {
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("authorization") {
             let trimmed = v.trim();
-            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            // 使用 bytes 切片，避免非 ASCII UTF-8（如 "éééé"）按字节切 7 引发 panic
+            let tb = trimmed.as_bytes();
+            if tb.len() >= 7
+                && tb[..6].eq_ignore_ascii_case(b"bearer")
+                && matches!(tb[6], b' ' | b'\t')
+            {
                 let tok = trimmed[7..].trim();
                 if !tok.is_empty() {
                     return Some(tok);
@@ -1590,7 +1607,7 @@ fn handle_client(
 ) {
     let _ = client.set_nodelay(true);
     let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
-    let Some((head, body, _body_permit)) = read_full_http_request(&mut client, &stop, &inner) else {
+    let Some((head, initial_body, deadline)) = read_http_request_head(&mut client, &stop) else {
         return;
     };
 
@@ -1622,6 +1639,7 @@ fn handle_client(
     let is_anthropic = head.method == "POST"
         && (path_only == "/v1/messages" || path_only == "/messages");
 
+    // 鉴权必须在读取完整请求体、预留内存配额与回复 100 Continue 之前执行，防止未鉴权慢速请求 DoS
     {
         let snap_auth = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(msg) = check_inbound_auth(&head.headers, &snap_auth.api_key, snap_auth.lan_share) {
@@ -1655,6 +1673,12 @@ fn handle_client(
         send_json_response(&mut client, "200 OK", &json);
         return;
     }
+
+    let Some((body, _body_permit)) =
+        read_http_request_body(&mut client, &stop, &inner, &head, initial_body, deadline)
+    else {
+        return;
+    };
 
     // 转发推理请求（支持 OpenAI `/v1/*` 与 Anthropic `/v1/messages`）
     let req_t0 = Instant::now();
@@ -1967,8 +1991,9 @@ pub(crate) fn proxy_to_backend(
         {
             continue;
         }
-        // 后端要求固定/独立 API Key 时，必须覆盖客户端自带的占位 Authorization（如 Bearer not-needed / local）
-        if force_bearer.is_some() && k.eq_ignore_ascii_case("authorization") {
+        // 剥离客户端用于路由器入站鉴权的 Authorization / X-Api-Key，避免向无鉴权本地后端泄漏路由 Key；
+        // 若后端要求固定/独立 API Key，统一由下方 force_bearer 覆盖注入。
+        if k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-api-key") {
             continue;
         }
         req_buf.push_str(&format!("{}: {}\r\n", k, v));
@@ -2003,6 +2028,7 @@ pub(crate) fn proxy_to_backend(
     let mut status_buf: Vec<u8> = Vec::with_capacity(64);
     let mut status_parsed = false;
     let mut skipping_1xx_body = false;
+    let mut sep_tail: Vec<u8> = Vec::with_capacity(3);
     loop {
         match upstream.read(&mut chunk) {
             Ok(0) => break,
@@ -2012,19 +2038,22 @@ pub(crate) fn proxy_to_backend(
                     let mut slice = &chunk[..n];
                     while !slice.is_empty() && !status_parsed {
                         if skipping_1xx_body {
-                            if let Some(pos) = slice.windows(4).position(|w| w == b"\r\n\r\n") {
+                            // 仅拼接上一包最多 3 字节尾部与当前包查找首个 \r\n\r\n，正确处理跨 read() 边界
+                            let tail_len = sep_tail.len();
+                            let mut combined = Vec::with_capacity(tail_len + slice.len());
+                            combined.extend_from_slice(&sep_tail);
+                            combined.extend_from_slice(slice);
+                            if let Some(pos) = combined.windows(4).position(|w| w == b"\r\n\r\n") {
                                 skipping_1xx_body = false;
+                                sep_tail.clear();
                                 status_buf.clear();
-                                slice = &slice[pos + 4..];
+                                let advance = (pos + 4).saturating_sub(tail_len);
+                                slice = &slice[advance.min(slice.len())..];
                                 continue;
-                            } else if slice.ends_with(b"\r\n") && status_buf.ends_with(b"\r\n") {
-                                skipping_1xx_body = false;
-                                status_buf.clear();
-                                break;
                             } else {
-                                let tail_len = slice.len().min(4);
-                                status_buf.clear();
-                                status_buf.extend_from_slice(&slice[slice.len() - tail_len..]);
+                                sep_tail.clear();
+                                let keep = combined.len().min(3);
+                                sep_tail.extend_from_slice(&combined[combined.len() - keep..]);
                                 break;
                             }
                         }
@@ -2042,14 +2071,7 @@ pub(crate) fn proxy_to_backend(
                                     // 跳过 100 Continue / 103 Early Hints 等临时响应头，等待真实状态码
                                     skipping_1xx_body = true;
                                     status_buf.clear();
-                                    if let Some(pos) = slice.windows(4).position(|w| w == b"\r\n\r\n") {
-                                        skipping_1xx_body = false;
-                                        slice = &slice[pos + 4..];
-                                    } else {
-                                        let tail_len = slice.len().min(4);
-                                        status_buf.extend_from_slice(&slice[slice.len() - tail_len..]);
-                                        break;
-                                    }
+                                    sep_tail.clear();
                                     continue;
                                 }
                                 status_code = code;
@@ -2601,6 +2623,11 @@ mod tests {
         assert!(check_inbound_auth(&bearer_ok, "sk-test-123", true).is_ok());
         assert!(check_inbound_auth(&bearer_lower, "sk-test-123", true).is_ok());
         assert!(check_inbound_auth(&x_ok, "sk-test-123", true).is_ok());
+        // 非 ASCII UTF-8 Authorization 不得按字节切 7 引发 panic；HTAB 分隔应正常识别
+        let non_ascii = vec![("Authorization".into(), "éééé".into())];
+        assert!(check_inbound_auth(&non_ascii, "sk-test-123", true).is_err());
+        let htab_ok = vec![("Authorization".into(), "Bearer\tsk-test-123".into())];
+        assert!(check_inbound_auth(&htab_ok, "sk-test-123", true).is_ok());
     }
 
     #[test]

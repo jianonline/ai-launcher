@@ -538,14 +538,18 @@ fn read_http_body_framed<R: Read>(
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let is_chunked = crate::router::headers_have_chunked(hdr_str);
-    let content_length = hdr_str.lines().skip(1).find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        if k.trim().eq_ignore_ascii_case("content-length") {
-            v.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    });
+    // 兼容调用方传入「含状态行」或「仅响应头」两种格式：仅当首行以 HTTP/ 开头时跳过
+    let content_length = hdr_str
+        .lines()
+        .skip_while(|line| line.starts_with("HTTP/"))
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        });
     let mut body_buf: Vec<u8> = Vec::new();
     if is_chunked {
         let chained = std::io::Cursor::new(left_over).chain(&mut reader);
@@ -581,10 +585,13 @@ fn read_http_body_framed<R: Read>(
             let need = cl - left_over.len();
             body_buf = left_over;
             body_buf.reserve(need);
-            reader
+            let got = reader
                 .take(need as u64)
                 .read_to_end(&mut body_buf)
                 .map_err(|e| format!("read upstream failed: {}", e))?;
+            if got < need {
+                return Err("Upstream closed connection before Content-Length completed".into());
+            }
             Ok(body_buf)
         }
     } else {
@@ -638,7 +645,7 @@ pub(crate) fn proxy_anthropic_non_stream(
                 left_over.extend_from_slice(&raw_hdr[after_start..]);
                 break (hdr_cow.into_owned(), code);
             }
-            if raw_hdr.len() >= MAX_ANTH_NON_STREAM_BYTES {
+            if raw_hdr.len() >= MAX_ANTH_HEADER_LINE_BYTES {
                 return Err("Upstream response headers too large".into());
             }
             let n = upstream
@@ -1042,17 +1049,23 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
                                 }
                             };
                             const MAX_SSE_TOOL_CALLS: usize = 128;
-                            if tool_blocks.len() + pending_tool_ids.len() + pending_tool_args.len()
-                                >= MAX_SSE_TOOL_CALLS * 3
-                                && !tool_blocks.contains_key(&oa_idx)
-                                && !pending_tool_ids.contains_key(&oa_idx)
-                                && !pending_tool_args.contains_key(&oa_idx)
-                            {
+                            let is_known_idx = tool_blocks.contains_key(&oa_idx)
+                                || pending_tool_ids.contains_key(&oa_idx)
+                                || pending_tool_args.contains_key(&oa_idx);
+                            let distinct_tool_count = tool_blocks
+                                .keys()
+                                .chain(pending_tool_ids.keys())
+                                .chain(pending_tool_args.keys())
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .len();
+                            if !is_known_idx && distinct_tool_count >= MAX_SSE_TOOL_CALLS {
                                 continue;
                             }
                             if let Some(id_str) = id_opt {
-                                tool_id_to_oa_idx.insert(id_str.to_string(), oa_idx);
-                                if !tool_blocks.contains_key(&oa_idx) {
+                                if !tool_blocks.contains_key(&oa_idx)
+                                    && tool_id_to_oa_idx.len() < MAX_SSE_TOOL_CALLS
+                                {
+                                    tool_id_to_oa_idx.insert(id_str.to_string(), oa_idx);
                                     pending_tool_ids.insert(oa_idx, id_str.to_string());
                                 }
                             }
@@ -1256,8 +1269,11 @@ pub(crate) fn proxy_anthropic_stream(
         break (code, hdrs);
     };
     if !(200..300).contains(&status_code) {
-        let err_bytes = read_http_body_framed(reader, Vec::new(), &resp_headers, 64 * 1024)
-            .unwrap_or_default();
+        // 尽量精确读取错误体；若超过 64 KiB 上限，仅保留提示而不静默吞成空消息
+        let err_bytes = match read_http_body_framed(reader, Vec::new(), &resp_headers, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => format!("HTTP {} ({})", status_code, e).into_bytes(),
+        };
         let err_body = String::from_utf8_lossy(&err_bytes);
         let err_json = serde_json::json!({
             "type": "error",
@@ -1829,5 +1845,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got_ck, b"hello world");
+
+        // 无状态行（proxy_anthropic_stream 传入的纯响应头，首行直接是 Content-Length）也不得跳过首行
+        let hdr_only_cl = "Content-Length: 5\r\nContent-Type: application/json\r\n";
+        let got_only = read_http_body_framed(HangAfter(b"error"), Vec::new(), hdr_only_cl, 1024)
+            .unwrap();
+        assert_eq!(got_only, b"error");
+
+        // Content-Length 未收满提前 EOF 必须报错，不能返回截断体
+        let trunc_res = read_http_body_framed(std::io::Cursor::new(b"hi"), Vec::new(), hdr_only_cl, 1024);
+        assert!(trunc_res.is_err());
     }
 }

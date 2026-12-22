@@ -150,7 +150,10 @@ pub(crate) fn script_has_stop_handler(content: &str) -> bool {
             || t.starts_with("elif ")
             || t.starts_with("[ ")
             || t.starts_with("[[ "))
-            && (t.contains("=") || t.contains("=="));
+            && (t.contains("=") || t.contains("=="))
+            && t.split("then")
+                .next()
+                .is_some_and(|cond| cond.contains("--stop"));
         if is_case_arm || is_cond {
             return true;
         }
@@ -311,11 +314,11 @@ $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
 if ($p) { \
   $portPids = (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess; \
   if ($portPids) { \
-    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(llama-server|llama_server|strata(-[a-z0-9_]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)') -or ($_.CommandLine -and $_.CommandLine -match '([/\\\\\"](llama-server|llama_server|strata|sd-server|serve_saya\\.py|server\\.py|main\\.py)(\\.exe)?([\\s\"]|$)|[\\s\"].*\\.(gguf|strata)([\\s\"]|$)|(^|\\s)--wrap(\\s|$))')) }).ProcessId \
+    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)') -or ($_.Name -match '^(cmd|conhost|powershell|pwsh|bash|sh|pythonw?|python3)(\\.exe)?$' -and $_.CommandLine -and $_.CommandLine -match '([/\\\\\"](llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|serve_saya\\.py|server\\.py|main\\.py)(\\.exe)?([\\s\"]|$)|serve\\.server|[\\s\"].*\\.(gguf|strata)([\\s\"]|$)|(^|\\s)--wrap(\\s|$))')) }).ProcessId \
   } \
 }; \
-if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(cmd|conhost|bash|sh|pythonw?|llama-server|llama_server|strata(-[a-z0-9_]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)')) -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
-if ($p -and $env:AI_STOP_KIND -eq 'sd') { $pr = '(^|\\s)--port(\\s+|=)' + [regex]::Escape($p) + '(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '[/\\\\]main\\.py(\\s|\"|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
+if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(cmd|conhost|powershell|pwsh|bash|sh|pythonw?|python3|llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)')) -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
+if ($p -and $env:AI_STOP_KIND -eq 'sd') { $pr = '(^|\\s)--port(\\s+|=)[\"\\x27]?' + [regex]::Escape($p) + '[\"\\x27]?(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '(^|[\\s/\"\\\\])main\\.py([\\s\"]|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
 $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
             let mut cmd = crate::proc::hidden(sys_tool("powershell"));
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
@@ -400,7 +403,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                     let mut pk = crate::proc::hidden("pkill");
                     pk.args([
                         "-f",
-                        &format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str),
+                        &format!("(llama-server|llama_server)([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str),
                     ]);
                     let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
                 } else if s.kind == ScriptKind::Strata {
@@ -408,7 +411,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                     pk.args([
                         "-f",
                         &format!(
-                            r#"(strata|serve/server\.py|serve\.server|([[:space:]/"']|^)server\.py).*(--port|-p)(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#,
+                            r#"((^|[/[:space:]"'])strata([._-][a-z0-9_.-]+)?([[:space:]"']|$)|serve/server\.py|serve\.server|([[:space:]/"']|^)server\.py).*(--port|-p)(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#,
                             p_str
                         ),
                     ]);
@@ -417,7 +420,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                     let mut pk = crate::proc::hidden("pkill");
                     pk.args([
                         "-f",
-                        &format!(r#"([[:space:]/"']|^)main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)"#, p_str),
+                        &format!(r#"([[:space:]/"']|^)main\.py.*--port(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#, p_str),
                     ]);
                     let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
                 } else if s.kind == ScriptKind::Diffusers {
@@ -425,7 +428,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                     pk.args([
                         "-f",
                         &format!(
-                            r"(sd-server|serve_saya\.py|diffusers|(^|/)sd[[:space:]]).*--port(=|[[:space:]]+){}([[:space:]]|$)",
+                            r#"(sd-server|serve_saya\.py|diffusers|(^|/)sd[[:space:]]).*--port(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#,
                             p_str
                         ),
                     ]);

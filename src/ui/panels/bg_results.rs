@@ -511,6 +511,11 @@ impl App {
                         invalidate_file_exists_cache(&old_mm);
                         invalidate_file_exists_cache(&mm);
                         self.model_store.models[idx].mmproj = mm.clone();
+                        let prev_vis = self.model_store.models[idx].params.vision.clone();
+                        if prev_vis.eq_ignore_ascii_case("off") {
+                            self.model_store.models[idx].params.vision.clear();
+                            self.model_store.models[idx].sync_active_profile();
+                        }
                         if self.save_models() {
                             if self
                                 .edit_key
@@ -518,11 +523,18 @@ impl App {
                                 .is_some_and(|k| k == mkey || k.starts_with(&prefix))
                             {
                                 self.edit_mmproj = mm.clone();
+                                if prev_vis.eq_ignore_ascii_case("off") {
+                                    self.m_edit.vision.clear();
+                                }
                             }
                             self.sync_router();
                             self.set_msg(crate::tf!("已为 {} 指定视觉文件：{}", model_name, mm), false);
                         } else {
                             self.model_store.models[idx].mmproj = old_mm;
+                            if prev_vis.eq_ignore_ascii_case("off") {
+                                self.model_store.models[idx].params.vision = prev_vis;
+                                self.model_store.models[idx].sync_active_profile();
+                            }
                         }
                     } else {
                         self.set_msg(
@@ -1267,6 +1279,7 @@ impl App {
                             self.hf_token_buf = self.config.hf_token.clone();
                             self.router_port_buf = self.config.router_port.clone();
                             self.router_idle_buf = self.config.router_idle_unload_min.to_string();
+                            self.router_api_key_buf = self.config.router_api_key.clone();
                             self.proxy_buf = self.config.proxy.clone();
                             self.proxy_synced = self.config.proxy.clone();
                             self.lan_port_chat_buf = self.config.lan_port_chat.clone();
@@ -1928,12 +1941,29 @@ impl App {
                 ));
             }
         }
+        let mut non_utf8_warn = false;
         let copied = std::fs::create_dir_all(&dir).and_then(|_| {
             let raw_bytes = std::fs::read(src)?;
-            if let (Ok(text), Some(src_dir)) = (std::str::from_utf8(&raw_bytes), src.parent()) {
+            let stripped = raw_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw_bytes);
+            if let (Ok(text), Some(src_dir)) = (std::str::from_utf8(stripped), src.parent()) {
                 let fixed = script::absolutize_imported_script_paths(text, src_dir);
                 crate::config::atomic_write(&dst, fixed.as_bytes()).map(|_| fixed.len() as u64)
+            } else if let Some(src_dir) = src.parent().filter(|p| p.to_string_lossy().is_ascii()) {
+                // 非 UTF-8（如 GBK 含中文注释）且原目录为纯 ASCII：无损单字节映射后仍可安全绝对化相对路径
+                let mapped: String = raw_bytes.iter().map(|&b| b as char).collect();
+                let fixed = script::absolutize_imported_script_paths(&mapped, src_dir);
+                let mut out = Vec::with_capacity(fixed.len());
+                let mut tmp = [0u8; 4];
+                for ch in fixed.chars() {
+                    if (ch as u32) <= 0xFF {
+                        out.push(ch as u8);
+                    } else {
+                        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    }
+                }
+                crate::config::atomic_write(&dst, &out).map(|_| out.len() as u64)
             } else {
+                non_utf8_warn = true;
                 std::fs::copy(src, &dst)
             }
         });
@@ -1945,9 +1975,15 @@ impl App {
             &dst,
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
         );
-        Ok((
-            dst,
-            crate::tf!("已导入 {}（{}）", target_name, dir.display()),
-        ))
+        let ok_msg = if non_utf8_warn {
+            crate::tf!(
+                "已导入 {}（{}；非 UTF-8 编码且路径含非 ASCII，未自动展开相对路径，若启动找不到文件请另存 UTF-8 后重导）",
+                target_name,
+                dir.display()
+            )
+        } else {
+            crate::tf!("已导入 {}（{}）", target_name, dir.display())
+        };
+        Ok((dst, ok_msg))
     }
 }

@@ -1040,15 +1040,6 @@ impl App {
     /// 放后台并带退避冷却，避免加载期或未就绪时频繁重试。
     /// 同步模型库快照与配置到内置 OpenAI 统一路由代理，并按开关启动/停止监听。
     pub(crate) fn sync_router(&mut self) {
-        if self.config.router_enabled
-            && self.config.lan_share
-            && self.config.router_api_key.trim().is_empty()
-        {
-            let key = config::generate_router_api_key();
-            self.config.router_api_key = key.clone();
-            self.router_api_key_buf = key;
-            let _ = self.config.save();
-        }
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
         let strata_bin = self.strata_bin_cached();
         self.router.sync_snapshot(
@@ -1614,10 +1605,27 @@ impl App {
     }
 
     pub(crate) fn save_config(&mut self) -> bool {
+        // 开启局域网路由前先生成入站 API Key，避免先写空 Key 再二次写盘并吞掉保存失败错误
+        let generated_key = if self.config.router_enabled
+            && self.config.lan_share
+            && self.config.router_api_key.trim().is_empty()
+        {
+            let key = config::generate_router_api_key();
+            self.config.router_api_key = key.clone();
+            Some(key)
+        } else {
+            None
+        };
         if let Err(e) = self.config.save() {
+            if generated_key.is_some() {
+                self.config.router_api_key.clear();
+            }
             self.set_msg(crate::tf!("保存配置失败：{}", e), true);
             false
         } else {
+            if let Some(key) = generated_key {
+                self.router_api_key_buf = key;
+            }
             if script::global_model_dirs() != self.config.model_dirs {
                 script::set_global_model_dirs(self.config.model_dirs.clone());
                 ui::invalidate_all_companion_caches();

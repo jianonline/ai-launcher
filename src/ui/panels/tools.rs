@@ -248,20 +248,41 @@ fn load_dup_digest_cache_from_disk() -> HashMap<String, CachedFileDigest> {
     let mut map =
         serde_json::from_str::<HashMap<String, CachedFileDigest>>(&raw).unwrap_or_default();
     map.retain(|_, v| is_valid_hex_digest(&v.md5, 32) && is_valid_hex_digest(&v.sha256, 64));
+    for v in map.values_mut() {
+        v.md5.make_ascii_lowercase();
+        v.sha256.make_ascii_lowercase();
+    }
     map
 }
 
-fn save_dup_digest_cache_to_disk(map: &HashMap<String, CachedFileDigest>) {
+fn save_dup_digest_cache_to_disk(map: &HashMap<String, CachedFileDigest>) -> bool {
     let Some(path) = dup_digest_cache_file_path() else {
-        return;
+        return true;
     };
-    if let Ok(bytes) = serde_json::to_vec(map) {
-        let _ = crate::config::atomic_write(&path, &bytes);
+    match serde_json::to_vec(map) {
+        Ok(bytes) => crate::config::atomic_write(&path, &bytes).is_ok(),
+        Err(_) => false,
     }
 }
 
-/// 批量将内存中变更过的重复文件哈希缓存原子落盘（避免在每条 cache miss 的互斥锁内同步写盘）。
+fn dup_digest_write_lock() -> &'static Mutex<()> {
+    static CELL: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(()))
+}
+
+struct FlushDigestCacheGuard;
+
+impl Drop for FlushDigestCacheGuard {
+    fn drop(&mut self) {
+        flush_dup_digest_cache();
+    }
+}
+
+/// 批量将内存中变更过的重复文件哈希缓存原子落盘（串行化写盘，避免与 clear/invalidate 乱序覆盖）。
 pub(crate) fn flush_dup_digest_cache() {
+    let _w = dup_digest_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if !DUP_DIGEST_CACHE_DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -269,7 +290,9 @@ pub(crate) fn flush_dup_digest_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    save_dup_digest_cache_to_disk(&snap);
+    if !save_dup_digest_cache_to_disk(&snap) {
+        DUP_DIGEST_CACHE_DIRTY.store(true, Ordering::Release);
+    }
 }
 
 fn dup_digest_cache() -> &'static Mutex<HashMap<String, CachedFileDigest>> {
@@ -286,11 +309,15 @@ pub(crate) fn dup_digest_cache_len() -> usize {
 }
 
 pub(crate) fn clear_dup_digest_cache() {
+    let _w = dup_digest_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    DUP_DIGEST_CACHE_DIRTY.store(false, Ordering::Release);
     let mut g = dup_digest_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     g.clear();
-    save_dup_digest_cache_to_disk(&g);
+    let _ = save_dup_digest_cache_to_disk(&g);
 }
 
 type FileDigestMetaKey = (String, u64, u128, Option<(u64, u64)>);
@@ -313,11 +340,14 @@ fn file_digest_meta_key(p: &Path) -> Option<FileDigestMetaKey> {
 pub(crate) fn invalidate_dup_digest_cache_path(path: &str) {
     let key = script::norm_path_cmp(path);
     if !key.is_empty() {
+        let _w = dup_digest_write_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut g = dup_digest_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if g.remove(&key).is_some() {
-            save_dup_digest_cache_to_disk(&g);
+            let _ = save_dup_digest_cache_to_disk(&g);
         }
     }
 }
@@ -1288,6 +1318,7 @@ pub(crate) fn compare_two_files(
         1,
         2,
     );
+    let _flush_guard = FlushDigestCacheGuard;
     let digests_b = compute_file_digests_cached(path_b, cancel, |read_b| {
         update_dup_progress(
             progress,
@@ -1524,6 +1555,7 @@ pub(crate) fn scan_duplicate_files(
     }
 
     let mut dup_groups: Vec<DupFileGroup> = Vec::new();
+    let _flush_guard = FlushDigestCacheGuard;
     let mut hashed_bytes_base = 0u64;
     let mut hashed_files_done = 0usize;
 

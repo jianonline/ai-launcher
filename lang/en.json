@@ -2071,5 +2071,6 @@
   "已清除路由 API Key": "Cleared Router API Key",
   "路由 API Key 已保存": "Router API Key saved",
   "局域网共享已开启：除 /health 外，所有路由请求须携带 Authorization: Bearer <Key> 或 x-api-key": "LAN sharing is on: all router requests except /health require Authorization: Bearer <Key> or x-api-key",
-  "已开启局域网共享：统一路由已要求携带 API Key（/health 除外）": "LAN sharing enabled: Unified Router now requires an API Key (except /health)"
+  "已开启局域网共享：统一路由已要求携带 API Key（/health 除外）": "LAN sharing enabled: Unified Router now requires an API Key (except /health)",
+  "已导入 {}（{}；非 UTF-8 编码且路径含非 ASCII，未自动展开相对路径，若启动找不到文件请另存 UTF-8 后重导）": "Imported {} ({}; non-UTF-8 encoding with non-ASCII path, relative paths were not absolutized — save as UTF-8 and re-import if files are not found)"
 }

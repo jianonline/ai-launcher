@@ -292,7 +292,7 @@ pub fn format_model_launch_command(
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| eff_model.port.trim());
-    let port = match raw_port.parse::<u16>() {
+    let port = match normalize_port_token(raw_port).parse::<u16>() {
         Ok(n) if n > 0 => n.to_string(),
         _ => model_default_port(eff_model).to_string(),
     };
@@ -444,14 +444,13 @@ fn start_llama_direct_inner(
         None if model.port.trim().is_empty() => model_default_port(model).to_string(),
         None => model.port.trim().to_string(),
     };
-    let port = match raw_port.parse::<u16>() {
+    let port = match normalize_port_token(&raw_port).parse::<u16>() {
         Ok(n) if n > 0 => n.to_string(),
         _ => return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", raw_port)),
     };
     let p = &model.params;
-    let extra_has_shard = p
-        .extra
-        .split_whitespace()
+    let extra_has_shard = parse_extra_args(&p.extra)
+        .iter()
         .any(|t| t == "--shard" || t.starts_with("--shard="));
     let fallback_shard = stage_external_shards_into_model_dir(model, &global_model_dirs(), false)?;
     let mut args = build_llama_direct_args(model, &port);
@@ -519,10 +518,16 @@ fn start_llama_direct_inner(
     };
     match out {
         Ok(mut child) => {
+            let pid = child.id();
+            let mkey = format!("m:{}", model.name);
+            // spawn 成功后立即登记 PID/mark，避免启动轮询窗口内点击「停止」漏杀子进程
+            record_launch_pid(&mkey, pid);
+            mark_launch(&mkey);
             // 参数写错（比如填了这版不认识的 flag）时 llama-server 会立刻退出，
             // 这里等一下看它是不是还活着，别让界面傻乎乎显示「加载中」
             std::thread::sleep(std::time::Duration::from_millis(400));
             if let Ok(Some(st)) = child.try_wait() {
+                clear_launch_pid(&mkey);
                 let tail = read_tail_lines(&log, 3);
                 let last = tail
                     .lines()
@@ -537,11 +542,7 @@ fn start_llama_direct_inner(
                 };
                 return Err(crate::tf!("启动失败（{}）：{}", code, last));
             }
-            let pid = child.id();
             reap_in_background(child);
-            let mkey = format!("m:{}", model.name);
-            record_launch_pid(&mkey, pid);
-            mark_launch(&mkey);
             set_port_override(&mkey, &port);
             // 仅在进程真正存活后再登记端口 API Key，避免冲突/早退覆盖仍在运行的旧服务鉴权信息
             let eff_llama_key = resolve_llama_port_api_key(p);
@@ -1000,7 +1001,10 @@ pub fn strata_model_preset(m: &crate::model_store::LlamaModel) -> String {
             .map(|c| {
                 if c.is_whitespace()
                     || c.is_control()
-                    || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    || matches!(
+                        c,
+                        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '&' | '^' | '%' | '!'
+                    )
                 {
                     '-'
                 } else {
@@ -1277,10 +1281,8 @@ pub(in crate::script) fn stage_external_shards_into_model_dir(
             bad_path
         ));
     }
-    let extra_has_shard = model
-        .params
-        .extra
-        .split_whitespace()
+    let extra_has_shard = parse_extra_args(&model.params.extra)
+        .iter()
         .any(|t| t == "--shard" || t.starts_with("--shard="));
     if !summary.missing.is_empty() && !(summary.missing.len() == 1 && extra_has_shard) {
         let mut parts: Vec<String> = summary
@@ -1560,7 +1562,7 @@ fn start_strata_direct_inner(
             }
         });
 
-    let port = match raw_port.parse::<u16>() {
+    let port = match normalize_port_token(&raw_port).parse::<u16>() {
         Ok(n) if n > 0 => n.to_string(),
         _ => return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", raw_port)),
     };
@@ -1752,12 +1754,18 @@ fn start_strata_direct_inner(
 
     match cmd.spawn() {
         Ok(mut child) => {
+            let pid = child.id();
+            let mkey = format!("m:{}", m.name);
+            // spawn 成功后立即登记 PID/mark，避免 1.8s 轮询窗口内点击「停止」漏杀子进程
+            record_launch_pid(&mkey, pid);
+            mark_launch(&mkey);
             // strata.cmd / python CLI 冷启动校验与报错需要 ~0.6~1.5s，轮询 1.8s 捕获早退，避免假阳性成功提示
             let started = std::time::Instant::now();
             let max_wait = std::time::Duration::from_millis(1800);
             let sock: Option<std::net::SocketAddr> = format!("127.0.0.1:{}", port).parse().ok();
             loop {
                 if let Ok(Some(st)) = child.try_wait() {
+                    clear_launch_pid(&mkey);
                     let tail = read_tail_lines(&log, 6);
                     let last = tail
                         .lines()
@@ -1789,11 +1797,7 @@ fn start_strata_direct_inner(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            let pid = child.id();
             reap_in_background(child);
-            let mkey = format!("m:{}", m.name);
-            record_launch_pid(&mkey, pid);
-            mark_launch(&mkey);
             set_port_override(&mkey, &port);
             let eff_key = resolve_strata_port_api_key(
                 m,

@@ -194,7 +194,12 @@ impl TuneParams {
         };
         let split_mode = get_flag(&["--split-mode", "-sm"]);
         let main_gpu = get_num(&["--main-gpu", "-mg"]);
-        let api_key = get_flag(&["--api-key"]);
+        let raw_api_key = get_flag(&["--api-key"]);
+        let api_key = if raw_api_key.is_empty() {
+            String::new()
+        } else {
+            expand_script_vars(&raw_api_key, content, script_dir)
+        };
         let think = get_flag(&["--reasoning", "-rea"]);
         let reasoning_format = get_flag(&["--reasoning-format"]);
         let reasoning_budget = get_num(&["--reasoning-budget"]);
@@ -453,9 +458,10 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
     let compiled: Vec<Regex> = aliases
         .iter()
         .filter_map(|flag| {
-            // 同时兼容未加引号（--config old.json）、逐参数引号写法（"--config" "old.json"）以及行尾无值裸开关（如末尾的 -fa）
+            // 同时兼容未加引号（--config old.json）、整段引号（"--config=old.json"）、逐参数引号（"--config" "old.json"）与行尾裸开关
             let pat = format!(
-                r#"(^|[\s(])(["']?{}["']?)(?:(\s+|=)("[^"]*"|'[^']*'|\S+)?|$)"#,
+                r#"(^|[\s(])(?:"({})(\s*=\s*)([^"]*)"|(["']?{}["']?)(?:(\s+|=)("[^"]*"|'[^']*'|\S+)?|$))"#,
+                regex::escape(flag),
                 regex::escape(flag)
             );
             Regex::new(&pat).ok()
@@ -470,35 +476,43 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
     let mut replaced = false;
     let mut out_lines: Vec<String> = Vec::new();
     for line in content.lines() {
-        if replaced || is_script_comment(line) {
+        if replaced || is_non_exec_launch_line(line) {
             out_lines.push(line.to_string());
             continue;
         }
         let mut cur = line.to_string();
         for re in &compiled {
             if let Some(m) = re.captures(&cur) {
-                if let (Some(full), Some(flag_m)) = (m.get(0), m.get(2)) {
+                if let Some(full) = m.get(0) {
                     let lead = m.get(1).map(|x| x.as_str()).unwrap_or("");
-                    let matched_flag = flag_m.as_str();
-                    let sep = m.get(3).map(|x| x.as_str()).unwrap_or("");
-                    let next_val = m.get(4).map(|x| x.as_str()).unwrap_or("");
-                    let next_unquoted = next_val.trim_matches(|c| c == '"' || c == '\'');
-                    let is_next_flag = !sep.contains('=')
-                        && next_unquoted.starts_with('-')
-                        && !next_unquoted
-                            .strip_prefix('-')
-                            .and_then(|r| r.chars().next())
-                            .is_some_and(|c| c.is_ascii_digit());
-                    let is_cont = !sep.contains('=') && (next_val == "^" || next_val == "\\");
-                    let end = if sep.is_empty() || is_next_flag || is_cont {
-                        flag_m.end()
-                    } else {
-                        full.end()
-                    };
-                    let rep = format!("{}{} {}", lead, matched_flag, v);
-                    cur.replace_range(full.start()..end, &rep);
-                    replaced = true;
-                    break;
+                    if let Some(qflag) = m.get(2) {
+                        // 整段引号写法："--config=old.json" -> --config <val>（保持引号平衡）
+                        let rep = format!("{}{} {}", lead, qflag.as_str(), v);
+                        cur.replace_range(full.start()..full.end(), &rep);
+                        replaced = true;
+                        break;
+                    } else if let Some(flag_m) = m.get(5) {
+                        let matched_flag = flag_m.as_str();
+                        let sep = m.get(6).map(|x| x.as_str()).unwrap_or("");
+                        let next_val = m.get(7).map(|x| x.as_str()).unwrap_or("");
+                        let next_unquoted = next_val.trim_matches(|c| c == '"' || c == '\'');
+                        let is_next_flag = !sep.contains('=')
+                            && next_unquoted.starts_with('-')
+                            && !next_unquoted
+                                .strip_prefix('-')
+                                .and_then(|r| r.chars().next())
+                                .is_some_and(|c| c.is_ascii_digit());
+                        let is_cont = !sep.contains('=') && (next_val == "^" || next_val == "\\");
+                        let end = if sep.is_empty() || is_next_flag || is_cont {
+                            flag_m.end()
+                        } else {
+                            full.end()
+                        };
+                        let rep = format!("{}{} {}", lead, matched_flag, v);
+                        cur.replace_range(full.start()..end, &rep);
+                        replaced = true;
+                        break;
+                    }
                 }
             }
         }
@@ -511,14 +525,13 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
     (out, replaced)
 }
 
-/// 校验 API Key 是否安全（禁止空格、控制字符、引号与 shell/cmd 元字符，防止破坏脚本命令行）。
+/// 校验 API Key 是否安全（仅允许可见 ASCII，禁止空格、控制字符、引号与 shell/cmd 元字符，防止破坏脚本命令行）。
 pub fn valid_api_key(s: &str) -> bool {
-    !s.chars().any(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(
-                c,
-                '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%' | '!'
+    s.bytes().all(|b| {
+        (0x21..=0x7e).contains(&b)
+            && !matches!(
+                b,
+                b'"' | b'\'' | b'&' | b'|' | b';' | b'<' | b'>' | b'^' | b'$' | b'`' | b'%' | b'!'
             )
     })
 }
@@ -564,13 +577,11 @@ fn insert_llama_flag(content: &str, snippet: &str) -> String {
     let target_idx = raw_lines
         .iter()
         .position(|line| {
-            !is_script_comment(line)
-                && !is_var_assign_line(line)
-                && line.to_ascii_lowercase().contains("llama-server")
+            !is_non_exec_launch_line(line) && line.to_ascii_lowercase().contains("llama-server")
         })
         .or_else(|| {
             raw_lines.iter().position(|line| {
-                if is_script_comment(line) || is_var_assign_line(line) {
+                if is_non_exec_launch_line(line) {
                     return false;
                 }
                 let toks = split_cmd_tokens(line);
@@ -661,11 +672,23 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
             }
             continue;
         }
-        let (next, hit) = replace_flag_non_comment(&out, aliases, v);
+        let eff_v = if aliases[0] == "--api-key"
+            && v.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'(' | b')' | b'=' | b',' | b'#' | b'*' | b'?' | b'\\' | b'[' | b']' | b'~' | b'{' | b'}'
+                )
+            })
+        {
+            format!("\"{}\"", v)
+        } else {
+            v.to_string()
+        };
+        let (next, hit) = replace_flag_non_comment(&out, aliases, &eff_v);
         if hit {
             out = next;
         } else {
-            out = insert_llama_flag(&out, &format!("{} {}", aliases[0], v));
+            out = insert_llama_flag(&out, &format!("{} {}", aliases[0], eff_v));
         }
     }
 
@@ -1055,7 +1078,7 @@ pub(in crate::script) fn remove_kv_flag_non_comment(content: &str, flag: &str) -
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
-        if is_script_comment(line) {
+        if is_non_exec_launch_line(line) {
             lines.push(line.to_string());
         } else {
             lines.push(re.replace_all(line, "").to_string());
@@ -1080,7 +1103,7 @@ fn remove_bool_flag_non_comment(content: &str, flag: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
-        if is_script_comment(line) {
+        if is_non_exec_launch_line(line) {
             lines.push(line.to_string());
         } else {
             let mut cur = line.to_string();
@@ -1127,7 +1150,7 @@ fn remove_set_key_non_comment(content: &str, key: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
-        if is_script_comment(line) {
+        if is_non_exec_launch_line(line) {
             lines.push(line.to_string());
         } else {
             lines.push(re.replace_all(line, "").to_string());
@@ -1801,7 +1824,8 @@ pub fn tune_params_to_model_params(p: &TuneParams) -> crate::model_store::ModelP
         fit_ctx: p.fit_ctx.trim().to_string(),
         cache_ram: p.cache_ram.trim().to_string(),
         cache_reuse: p.cache_reuse.trim().to_string(),
-        cache_disk: p.cache_disk.trim().to_string(),
+        // 剥离本机磁盘缓存路径，防止跨模型/跨机器套用预设时报错或串盘
+        cache_disk: String::new(),
         cache_disk_max_size: p.cache_disk_max_size.trim().to_string(),
         cache_disk_min_tokens: p.cache_disk_min_tokens.trim().to_string(),
         kv_unified: p.kv_unified.trim().to_string(),
@@ -1856,36 +1880,24 @@ pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store
 }
 
 fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: &TuneParams) {
+    // 核心数值/路径字段仅在非空时覆盖，避免空字段误抹模型库已配置值
     for (dst, src) in [
         (&mut dst_params.ctx, &tp.ctx),
         (&mut dst_params.kv, &tp.kv),
-        (&mut dst_params.fa, &tp.fa),
         (&mut dst_params.ngl, &tp.ngl),
         (&mut dst_params.threads, &tp.threads),
         (&mut dst_params.batch, &tp.batch),
         (&mut dst_params.ubatch, &tp.ubatch),
         (&mut dst_params.parallel, &tp.parallel),
         (&mut dst_params.n_cpu_moe, &tp.n_cpu_moe),
-        (&mut dst_params.fit, &tp.fit),
         (&mut dst_params.fit_target, &tp.fit_target),
         (&mut dst_params.fit_ctx, &tp.fit_ctx),
         (&mut dst_params.cache_ram, &tp.cache_ram),
         (&mut dst_params.cache_reuse, &tp.cache_reuse),
-        (&mut dst_params.cache_disk, &tp.cache_disk),
-        (&mut dst_params.cache_disk_max_size, &tp.cache_disk_max_size),
-        (&mut dst_params.cache_disk_min_tokens, &tp.cache_disk_min_tokens),
-        (&mut dst_params.kv_unified, &tp.kv_unified),
-        (&mut dst_params.context_shift, &tp.context_shift),
-        (&mut dst_params.kv_unified_preempt, &tp.kv_unified_preempt),
-        (&mut dst_params.cache_idle_slots, &tp.cache_idle_slots),
         (&mut dst_params.split_mode, &tp.split_mode),
         (&mut dst_params.main_gpu, &tp.main_gpu),
-        (&mut dst_params.api_key, &tp.api_key),
         (&mut dst_params.reasoning, &tp.think),
-        (&mut dst_params.reasoning_format, &tp.reasoning_format),
         (&mut dst_params.reasoning_budget, &tp.reasoning_budget),
-        (&mut dst_params.reasoning_effort, &tp.reasoning_effort),
-        (&mut dst_params.spec_type, &tp.spec_type),
         (&mut dst_params.spec_draft_n_max, &tp.spec_draft_n_max),
         (&mut dst_params.shard, &tp.shard),
     ] {
@@ -1893,6 +1905,24 @@ fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: 
         if !v.is_empty() {
             *dst = v.to_string();
         }
+    }
+    // 具备「留空即默认/清除」语义的三态开关与可选参数，同步允许空值清空模型库旧值
+    for (dst, src) in [
+        (&mut dst_params.fa, &tp.fa),
+        (&mut dst_params.fit, &tp.fit),
+        (&mut dst_params.cache_disk, &tp.cache_disk),
+        (&mut dst_params.cache_disk_max_size, &tp.cache_disk_max_size),
+        (&mut dst_params.cache_disk_min_tokens, &tp.cache_disk_min_tokens),
+        (&mut dst_params.kv_unified, &tp.kv_unified),
+        (&mut dst_params.context_shift, &tp.context_shift),
+        (&mut dst_params.kv_unified_preempt, &tp.kv_unified_preempt),
+        (&mut dst_params.cache_idle_slots, &tp.cache_idle_slots),
+        (&mut dst_params.api_key, &tp.api_key),
+        (&mut dst_params.reasoning_format, &tp.reasoning_format),
+        (&mut dst_params.reasoning_effort, &tp.reasoning_effort),
+        (&mut dst_params.spec_type, &tp.spec_type),
+    ] {
+        *dst = src.trim().to_string();
     }
     if !tp.api_key.trim().is_empty() {
         dst_params.no_api_key = false;
