@@ -422,10 +422,11 @@ pub fn strata_shape_display_name(shape: &str) -> String {
     match shape.trim().to_ascii_lowercase().as_str() {
         "" => "Qwen4 / Qwen3.8 / Qwen3.6 主引擎".to_string(),
         "q4_lite" => "Qwen4-35B-A3B".to_string(),
+        "glimmer" => "Muse-Glimmer 1.5 30B (glimmer)".to_string(),
         "inkling2" => "Inkling-2-Mini (inkling2)".to_string(),
-        "hy4" => "Hy4-Flash (hy4)".to_string(),
+        "hy4" => "Hy4.1-Flash (hy4)".to_string(),
         "ling32" => "Ling-3.2-Air (ling32)".to_string(),
-        "dsv41" => "DeepSeek-V4.1 (dsv41)".to_string(),
+        "dsv41" => "DeepSeek-V4.1-Flash (dsv41)".to_string(),
         "nemochonk" => "NemoChonk-Nano-95B-A7B (nemochonk)".to_string(),
         other => format!("{} 专用引擎", other),
     }
@@ -439,12 +440,17 @@ pub fn is_known_strata_arch(arch: &str) -> bool {
             | "qwen4exp_q4_lite"
             | "qwen4_moe"
             | "qwen35moe"
+            | "muse-glimmer"
+            | "muse_glimmer"
+            | "glimmer"
             | "inkling2"
             | "inkling2_loop"
             | "hy4flash"
             | "hy_v4_flash"
+            | "hy4"
             | "ling32"
             | "dsv41"
+            | "deepseek41"
             | "nemochonk"
     )
 }
@@ -980,6 +986,11 @@ fn compute_strata_supported_archs() -> Vec<String> {
                         push_unique_arch(&mut set, "qwen4exp_q4_lite");
                         push_unique_arch(&mut set, "qwen4_moe");
                     }
+                    "glimmer" => {
+                        push_unique_arch(&mut set, "muse-glimmer");
+                        push_unique_arch(&mut set, "muse_glimmer");
+                    }
+                    "dsv41" => push_unique_arch(&mut set, "deepseek41"),
                     "inkling2" => push_unique_arch(&mut set, "inkling2_loop"),
                     "hy4" => {
                         push_unique_arch(&mut set, "hy4flash");

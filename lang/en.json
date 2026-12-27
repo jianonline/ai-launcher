@@ -2359,5 +2359,9 @@
   "HuggingFace Token 格式无效（仅允许可见 ASCII 且不含空格）": "Invalid HuggingFace token format (visible ASCII without spaces only)",
   "Token 格式无效": "Invalid token format",
   "⚠ 模型文件不存在（可能已被移动或删除）": "⚠ Model file not found (may have been moved or deleted)",
-  "路由 API Key 格式无效": "Invalid router API key format"
+  "路由 API Key 格式无效": "Invalid router API key format",
+  "推理强度档位（Muse-Glimmer 支持 off / low / medium / high / xhigh）": "Reasoning effort level (Muse-Glimmer supports off / low / medium / high / xhigh)",
+  "推理强度档位（DeepSeek-V4.1-Flash 支持 none / low / medium / high / max）": "Reasoning effort level (DeepSeek-V4.1-Flash supports none / low / medium / high / max)",
+  "推理强度档位（NemoChonk 支持 low / high / max；关闭思考请使用思考开关）": "Reasoning effort level (NemoChonk supports low / high / max; use the thinking toggle to disable reasoning)",
+  "推理强度档位（主引擎 / Qwen4 支持 off / low / high / xhigh）": "Reasoning effort level (Main engine / Qwen4 supports off / low / high / xhigh)"
 }

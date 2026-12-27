@@ -358,7 +358,10 @@ impl App {
                             .selected_text(kv_label)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut p.kv, String::new(), i18n::t("引擎默认"));
-                                for v in ["int8", "q4_0", "k8v4", "fp8", "k8v8", "fp16"] {
+                                for v in [
+                                    "auto", "int8", "q8_0", "q5_0", "q4_0", "q4_1", "k8v4", "fp8",
+                                    "k8v8", "nvfp4", "fp16", "bf16",
+                                ] {
                                     ui.selectable_value(&mut p.kv, v.to_string(), v);
                                 }
                             });
@@ -620,22 +623,27 @@ impl App {
                     },
                 );
 
+                let eff_shape = s
+                    .strata_series
+                    .as_ref()
+                    .map(|si| si.shape.as_str())
+                    .unwrap_or("");
+                let eff_tip = model_store::strata_effort_tooltip(eff_shape);
                 tune_row(
                     ui,
                     lw,
                     i18n::t("推理强度 (--effort)"),
-                    i18n::t("strata launch 原生推理强度档位（off / low / high / xhigh；Strata 0.2.37 不接受 medium）"),
+                    i18n::t(eff_tip),
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            let cur_ef = model_store::normalize_strata_effort_str(&p.effort);
-                            for (v, l) in [
-                                ("", i18n::t("引擎默认")),
-                                ("off", "off"),
-                                ("low", "low"),
-                                ("high", "high"),
-                                ("xhigh", "xhigh"),
-                            ] {
-                                if theme::pill(ui, l, cur_ef == v).clicked() {
+                            let cur_ef = model_store::normalize_effort_for_strata_shape(
+                                &p.effort,
+                                eff_shape,
+                            )
+                            .unwrap_or_default();
+                            for &(v, l) in model_store::strata_effort_choices(eff_shape) {
+                                let label = if v.is_empty() { i18n::t(l) } else { l };
+                                if theme::pill(ui, label, cur_ef == v).clicked() {
                                     p.effort = v.to_string();
                                 }
                             }

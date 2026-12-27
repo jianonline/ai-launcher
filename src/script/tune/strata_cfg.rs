@@ -213,13 +213,24 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
                 "--max-ctx"
             }
         }
-        "ling32" | "nemochonk" => "--ctx",
-        "hy4flash" | "hy_v4_flash" | "hy4-flash" => "--context",
+        "ling32" | "nemochonk" | "muse-glimmer" | "muse_glimmer" | "glimmer" => "--ctx",
+        "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4" => {
+            let model_arg = flag_value(args, "--model")
+                .or_else(|| flag_value(args, "--native"))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if model_arg.ends_with(".gguf") {
+                "--max-context"
+            } else {
+                "--context"
+            }
+        }
+        "deepseek41" | "dsv41" => "--max-context",
         _ => "--max-context",
     }
 }
 
-/// 已知架构在 `user_args` 未预设 `--kv`/`--kv-dtype` 时，返回对应的默认 KV flag 名；未知架构不猜。
+/// 已知架构在 `user_args` 未预设 `--kv`/`--kv-dtype` 时，返回对应的默认 KV flag 名；`arch` 缺失时兜底检查 `exe`。
 fn default_kv_flag(cfg: &serde_json::Map<String, serde_json::Value>) -> Option<&'static str> {
     let arch = cfg
         .get("arch")
@@ -227,10 +238,29 @@ fn default_kv_flag(cfg: &serde_json::Map<String, serde_json::Value>) -> Option<&
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let exe = cfg
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     match arch.as_str() {
         "inkling2" | "inkling2_loop" => Some("--kv-dtype"),
-        "qwen4exp_q4_lite" | "qwen4exp" | "qwen35moe" | "hy4flash" | "hy_v4_flash" | "hy4-flash"
-        | "ling32" | "dsv41" | "nemochonk" => Some("--kv"),
+        "qwen4exp_q4_lite" | "qwen4exp" | "qwen35moe" | "muse-glimmer" | "muse_glimmer"
+        | "glimmer" | "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4" | "ling32"
+        | "dsv41" | "deepseek41" | "nemochonk" => Some("--kv"),
+        "" => {
+            if exe.contains("inkling") {
+                Some("--kv-dtype")
+            } else if ["glimmer", "dsv41", "deepseek41", "hy4", "nemochonk", "ling32", "q4-lite", "q4_lite"]
+                .iter()
+                .any(|k| exe.contains(k))
+            {
+                Some("--kv")
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -314,6 +344,13 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
         .or_else(|| v.get("gpu").and_then(gpu_value_to_string))
         .unwrap_or_default();
     p.idle_unload = flag_value(&eff, "--idle-unload")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|secs| secs.div_ceil(60).to_string())
+        .or_else(|| {
+            v.get("idle_unload_s")
+                .and_then(|x| x.as_u64())
+                .map(|secs| secs.div_ceil(60).to_string())
+        })
         .or_else(|| {
             v.get("idle_unload_minutes")
                 .and_then(|x| x.as_u64())
@@ -447,6 +484,63 @@ fn strata_cfg_is_nemochonk_engine(obj: &serde_json::Map<String, serde_json::Valu
     .any(|k| obj.contains_key(*k))
 }
 
+fn strata_cfg_is_glimmer_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let arch = obj
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let exe = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let family = obj
+        .get("family")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if arch.contains("glimmer") || exe.contains("glimmer") || family == "glimmer" {
+        return true;
+    }
+    ["glimmer_mmproj", "glimmer_vision_device", "glimmer_draft"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+}
+
+fn strata_cfg_is_dsv41_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let arch = obj
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let exe = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let family = obj
+        .get("family")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(arch.as_str(), "deepseek41" | "dsv41")
+        || matches!(family.as_str(), "dsv41" | "deepseek41")
+        || exe.contains("dsv41")
+        || exe.contains("deepseek41")
+    {
+        return true;
+    }
+    [
+        "dsv41_engram",
+        "dsv41_dspark",
+        "dsv41_mmproj",
+        "dsv41_vision_device",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k))
+}
+
 fn strata_cfg_is_inkling_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     let arch = obj
         .get("arch")
@@ -461,12 +555,35 @@ fn strata_cfg_is_inkling_engine(obj: &serde_json::Map<String, serde_json::Value>
     arch.contains("inkling") || exe.contains("inkling")
 }
 
+fn strata_cfg_is_non_inkling_shape(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let arch = obj
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let exe = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        arch.as_str(),
+        "muse-glimmer" | "muse_glimmer" | "glimmer" | "deepseek41" | "dsv41" | "hy4flash"
+            | "hy_v4_flash" | "hy4" | "nemochonk" | "ling32"
+    ) || ["glimmer", "dsv41", "deepseek41", "hy4", "nemochonk", "ling32"]
+        .iter()
+        .any(|k| exe.contains(k))
+}
+
 fn incompatible_user_flags_for(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> &'static [&'static str] {
-    // `--vram-reserve` 是旧 strata-q4-lite 专属 flag，主引擎不认识（报 unknown argument），
-    // 显存预留统一走 `--vram-reserve-mib` / 顶层 `vram_reserve_mib`；这里兜底剥离。
-    if strata_cfg_is_q4_lite_standalone(obj) || strata_cfg_is_nemochonk_engine(obj) {
+    // `--vram-reserve` 是旧 strata-q4-lite 专属 flag，主引擎不认识；
+    // Strata 0.2.38–0.2.44 在 shape 引擎（glimmer/dsv41/hy4/nemochonk/ling32）上同样拒绝 `--prompt-cache-spread`。
+    if strata_cfg_is_q4_lite_standalone(obj)
+        || strata_cfg_is_nemochonk_engine(obj)
+        || strata_cfg_is_non_inkling_shape(obj)
+    {
         &[
             "--kv-offload",
             "--kv-resident",
@@ -474,6 +591,7 @@ fn incompatible_user_flags_for(
             "--turbo-max",
             "--fast-kernels",
             "--kv-prealloc",
+            "--prompt-cache-spread",
             "--vram-reserve",
         ]
     } else if strata_cfg_is_qwen4_engine(obj) && !strata_cfg_is_inkling_engine(obj) {
@@ -870,9 +988,15 @@ pub fn save_strata_params_to_config(
     let is_q4_standalone = strata_cfg_is_q4_lite_standalone(obj);
     let is_qwen4 = strata_cfg_is_qwen4_engine(obj);
     let is_nemochonk = strata_cfg_is_nemochonk_engine(obj);
-    let allow_inkling_flags =
-        strata_cfg_is_inkling_engine(obj) || (!is_q4_standalone && !is_qwen4 && !is_nemochonk);
-    let allow_kv_resident = !is_q4_standalone && !is_nemochonk;
+    let is_other_shape = strata_cfg_is_non_inkling_shape(obj);
+    let allow_inkling_flags = strata_cfg_is_inkling_engine(obj)
+        || (!is_q4_standalone && !is_qwen4 && !is_nemochonk && !is_other_shape);
+    let allow_kv_resident = !is_q4_standalone && !is_nemochonk && !is_other_shape;
+    // Strata 0.2.38–0.2.44 在 shape 引擎（glimmer/dsv41/hy4/nemochonk/ling32）上会拒绝 --prompt-cache-spread
+    if is_other_shape || is_nemochonk {
+        set_group(&mut groups, "--prompt-cache-spread", None);
+        clear_base(&mut base_groups, &mut base_changed, "--prompt-cache-spread");
+    }
 
     // 加速模式：--turbo / --turbo-max 互斥（仅 Inkling / 兼容引擎支持，q4-lite 会报 unknown option）
     set_group(&mut groups, "--turbo", None);
@@ -965,16 +1089,21 @@ pub fn save_strata_params_to_config(
         clear_base(&mut base_groups, &mut base_changed, "--gpu");
     }
 
-    // 空闲自动卸载（顶层 idle_unload_minutes 整数字段，同时清掉残留 CLI --idle-unload）
+    // 空闲自动卸载：Strata 0.2.44 `serve/server.py` 仅认顶层 `idle_unload_s`（秒），同步移除旧键 `idle_unload_minutes`
     set_group(&mut groups, "--idle-unload", None);
     clear_base(&mut base_groups, &mut base_changed, "--idle-unload");
     let idle_s = p.idle_unload.trim();
     if idle_s.is_empty() {
+        obj.remove("idle_unload_s");
         obj.remove("idle_unload_minutes");
-    } else if let Ok(n) = idle_s.parse::<u64>() {
-        obj.insert("idle_unload_minutes".to_string(), serde_json::Value::from(n));
+    } else if let Ok(mins) = idle_s.parse::<u64>() {
+        obj.remove("idle_unload_minutes");
+        obj.insert(
+            "idle_unload_s".to_string(),
+            serde_json::Value::from(mins.saturating_mul(60)),
+        );
     } else {
-        ignored.push("空闲卸载 (idle_unload_minutes)".to_string());
+        ignored.push("空闲卸载 (idle_unload_s)".to_string());
     }
 
     // 顶层 drafting 字段（Strata 0.2.29+ Qwen4 等运行配置原生支持 mtp / dflash2 / auto / off）
@@ -1211,6 +1340,8 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
         .filter(|s| !s.is_empty())
         .or_else(|| {
             v.get("nemochonk_vision")
+                .or_else(|| v.get("glimmer_mmproj"))
+                .or_else(|| v.get("dsv41_mmproj"))
                 .and_then(|s| s.as_str())
                 .map(str::to_string)
                 .filter(|s| !s.is_empty())
@@ -1224,6 +1355,8 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
         .unwrap_or_else(|| {
             let dev = v
                 .get("nemochonk_vision_device")
+                .or_else(|| v.get("glimmer_vision_device"))
+                .or_else(|| v.get("dsv41_vision_device"))
                 .or_else(|| v.get("vision_device"))
                 .and_then(|s| s.as_str())
                 .map(str::to_string)
@@ -1285,14 +1418,79 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
     let eff = effective_args(&args, &user);
     let has_vision_obj = obj.get("vision").is_some_and(|v| v.is_object());
     let is_nemochonk_vision = !has_vision_obj && strata_cfg_is_nemochonk_engine(obj);
+    let is_glimmer_vision =
+        !has_vision_obj && !is_nemochonk_vision && strata_cfg_is_glimmer_engine(obj);
+    let is_dsv41_vision = !has_vision_obj
+        && !is_nemochonk_vision
+        && !is_glimmer_vision
+        && strata_cfg_is_dsv41_engine(obj);
     let is_qwen4_vision = !has_vision_obj
         && !is_nemochonk_vision
+        && !is_glimmer_vision
+        && !is_dsv41_vision
         && (strata_cfg_is_qwen4_engine(obj)
             || obj.contains_key("ui_vision_device")
             || flag_value(&eff, "--vision")
                 .is_some_and(|s| !is_vision_mode_keyword(&s)));
 
-    if is_nemochonk_vision {
+    if is_glimmer_vision || is_dsv41_vision {
+        // Strata 0.2.38–0.2.44 Glimmer / DeepSeek-V4.1-Flash：顶层键 *_mmproj / *_vision_device
+        // 与 args / args_written 中的 --mmproj / --vision-mode 同步；绝不写入旧版 vision 对象或 --vision <path>。
+        let (mm_key, dev_key) = if is_glimmer_vision {
+            ("glimmer_mmproj", "glimmer_vision_device")
+        } else {
+            ("dsv41_mmproj", "dsv41_vision_device")
+        };
+        let mut args_groups = arg_groups(&args);
+        let mut user_groups = arg_groups(&user);
+        set_group(&mut user_groups, "--mmproj", None);
+        set_group(&mut user_groups, "--vision-mode", None);
+        set_group(&mut user_groups, "--vision", None);
+        set_group(&mut args_groups, "--vision", None);
+        if cfg.enabled && !mm.is_empty() {
+            let dev = if cfg.gpu { "gpu" } else { "cpu" };
+            obj.insert(mm_key.to_string(), serde_json::Value::String(mm.clone()));
+            obj.insert(dev_key.to_string(), serde_json::Value::String(dev.to_string()));
+            set_group(&mut args_groups, "--mmproj", Some(mm.clone()));
+            set_group(&mut args_groups, "--vision-mode", Some(dev.to_string()));
+        } else {
+            obj.remove(mm_key);
+            obj.remove(dev_key);
+            set_group(&mut args_groups, "--mmproj", None);
+            set_group(&mut args_groups, "--vision-mode", None);
+            if is_dsv41_vision {
+                args_groups.retain(|g| {
+                    !matches!(
+                        g.first().map(String::as_str),
+                        Some("--vision-resident" | "--vision-lazy")
+                    )
+                });
+                user_groups.retain(|g| {
+                    !matches!(
+                        g.first().map(String::as_str),
+                        Some("--vision-resident" | "--vision-lazy")
+                    )
+                });
+            }
+        }
+        let flat_args: Vec<serde_json::Value> = args_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        obj.insert("args".to_string(), serde_json::Value::Array(flat_args.clone()));
+        if obj.contains_key("args_written") {
+            obj.insert("args_written".to_string(), serde_json::Value::Array(flat_args));
+        }
+        let flat_user: Vec<serde_json::Value> = user_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        if !flat_user.is_empty() || obj.contains_key("user_args") {
+            obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
+        }
+    } else if is_nemochonk_vision {
         // Strata 0.2.35/0.2.36 NemoChonk .strata pack: 同步顶层键 nemochonk_vision / nemochonk_vision_device
         // 与 args / args_written 中的 --vision / --vision-mode（实测 Strata 0.2.36 落盘 JSON 同时含两处）。
         let mut args_groups = arg_groups(&args);
@@ -1778,6 +1976,39 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
             .or_else(|| v.get("ngram").and_then(|s| s.as_str()).map(str::to_string))
             .or_else(|| v.get("qwen4_ngram").and_then(|s| s.as_str()).map(str::to_string)),
     );
+    let non_toggle = |s: String| {
+        let low = s.trim().to_ascii_lowercase();
+        if low.is_empty() || matches!(low.as_str(), "on" | "off" | "auto" | "none") {
+            None
+        } else {
+            Some(s)
+        }
+    };
+    push(
+        "Glimmer Draft",
+        v.get("glimmer_draft")
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+            .and_then(non_toggle)
+            .or_else(|| flag_value(&eff, "--draft").and_then(non_toggle)),
+    );
+    push(
+        "Engram",
+        v.get("dsv41_engram")
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+            .and_then(non_toggle)
+            .or_else(|| flag_value(&eff, "--engram").and_then(non_toggle)),
+    );
+    push(
+        "DSpark-3",
+        v.get("dsv41_dspark")
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+            .and_then(non_toggle)
+            .or_else(|| flag_value(&eff, "--dspark-gguf").and_then(non_toggle)),
+    );
+    push("DFly2.1", flag_value(&eff, "--dfly-model").and_then(non_toggle));
     let vis_path = v
         .get("vision")
         .and_then(|o| o.get("mmproj"))
@@ -1786,6 +2017,8 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             v.get("nemochonk_vision")
+                .or_else(|| v.get("glimmer_mmproj"))
+                .or_else(|| v.get("dsv41_mmproj"))
                 .and_then(|s| s.as_str())
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty())
@@ -2424,6 +2657,9 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
         (&["--model-draft", "-md", "--draft-model"], true),
         (&["--shard"], true),
         (&["--ple-gguf"], true),
+        (&["--engram"], true),
+        (&["--dspark-gguf"], true),
+        (&["--dfly-model"], true),
         (&["--ngram"], true),
         (&["--dflash"], true),
         (&["--mtp", "--mtp-gguf", "--mtp-dir"], true),

@@ -5,6 +5,51 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.16] - 2026-12-27
+
+### 简体中文
+
+#### Strata 0.2.38–0.2.44 全量适配 (Strata Adaptation)
+- **新模型家族与引擎识别 (`src/system/strata.rs`, `src/script/tune/strata_series.rs`)**：
+  - 补齐 `Muse-Glimmer 1.5 30B (glimmer)`、`DeepSeek-V4.1-Flash (dsv41)`、`Hy4.1-Flash (hy4)` 的架构判定、显示名、构建档位（含 NemoChonk GSQ-RCO 与 `CHiPS-Ultra` / `CHiPS-Compact`）及 `cli_family`。
+- **运行配置参数与直启 CLI 对齐 (`src/script/tune/strata_cfg.rs`, `src/script/launch/direct.rs`)**：
+  - 按家族修正 `default_ctx_flag` 与 `default_kv_flag`；`save_strata_params_to_config` 与直启路径按 shape 剥离不兼容的 `--prompt-cache-spread` 等标志（主引擎 Qwen3.8 保留）。
+  - `idle_unload` 统一读写 `idle_unload_s`（秒），直启 CLI 注入 `--set idle-unload=<mins*60>`；移除已失效的 `--set lazy-load=1`（保留 JSON 顶层 `"lazy_load": true`）。
+- **Glimmer / DSV41 视觉与伴随文件读写 (`src/script/tune/strata_cfg.rs`, `src/script/companions.rs`, `src/script/mod.rs`)**：
+  - 适配真实 schema：`glimmer_mmproj` / `glimmer_vision_device`、`dsv41_mmproj` / `dsv41_vision_device` 与 `--mmproj` / `--vision-mode` 双向同步，不再误写旧版 `vision` 对象或 `--vision <path>`；关闭 DSV41 视觉时同步清理 `--vision-resident` / `--vision-lazy`。
+  - `load_strata_config_companions` 补齐 `Glimmer Draft`、`Engram`、`DSpark-3`、`DFly2.1` 并过滤 `on`/`off`/`auto`/`none` 开关词；导入路径绝对化与辅助文件判定覆盖 `--engram`、`--dspark-gguf`、`--dfly-model` 与 `engram`/`dspark`/`dfly`/`dfly2`。
+- **按家族精确化 KV / MTP / 推理强度与 UI 交互 (`src/model_store.rs`, `src/ui/helpers/cache.rs`, `src/ui/library/health.rs`, `src/ui/tune/{model_strata,strata_config,strata_script}.rs`)**：
+  - `sanitize_strata_kv_for_model` 在 NemoChonk 保留 `bf16` / `q8_0` / `q4_0` 并映射 `int8 → q8_0`，常规路径支持 `auto` / `q5_0` / `q4_1` / `nvfp4`；允许 `--mtp auto`。
+  - 新增 `normalize_effort_for_strata_shape`、`strata_effort_choices`、`strata_effort_tooltip` 与 `strata_cfg_shape_cached`（30s TTL），模型库、运行配置、脚本三处调参页按 shape 动态显示 `effort` 档位与提示；健康检查与自动推荐排除非 Inkling shape 引擎。
+- **统一路由按家族规范化与重命名回退 (`src/router.rs`)**：
+  - 新增 `normalize_strata_request_body_for_model_with_shape`：NemoChonk 剥离拒绝参数并在关闭思考时同步剥离 `reasoning_budget`；Glimmer 保留 `medium` 并剥离 `logprobs`/`logit_bias`；DSV41 保留 `none/low/medium/high/max`；Hy4 剥离 `logprobs`。
+  - 新增 `strata_shape_cache`（30s TTL）与 `resolve_strata_shape_for_router`，重命名模型无法直接识别 shape 时回退查询已匹配的 `strata-*.json`。
+- **国际化与测试 (`lang/en.json`, `src/script/tests/strata_tests.rs`, `src/system/tests.rs`, `src/router.rs`)**：
+  - 补充 4 条 shape 专属 `effort` 提示翻译（`lang/en.json` 共 2,365 键）。
+  - 新增/更新 `test_strata_0244_new_families_kv_ctx_and_prompt_cache_spread`、`test_strata_glimmer_dsv41_vision_and_companions`、`test_normalize_strata_request_body_for_model_v0244` 等回归测试。
+
+### English
+
+#### Strata 0.2.38–0.2.44 Adaptation
+- **New model families and engine detection (`src/system/strata.rs`, `src/script/tune/strata_series.rs`)**:
+  - Added detection, display names, build catalogs (including NemoChonk GSQ-RCO and `CHiPS-Ultra` / `CHiPS-Compact`), and `cli_family` for `Muse-Glimmer 1.5 30B (glimmer)`, `DeepSeek-V4.1-Flash (dsv41)`, and `Hy4.1-Flash (hy4)`.
+- **Config parameter and direct CLI alignment (`src/script/tune/strata_cfg.rs`, `src/script/launch/direct.rs`)**:
+  - Aligned `default_ctx_flag` / `default_kv_flag` per family; stripped incompatible `--prompt-cache-spread` and Inkling flags on non-Inkling shape engines while preserving `--prompt-cache-spread` for main Qwen3.8.
+  - Switched `idle_unload` to `idle_unload_s` (seconds) and CLI `--set idle-unload=<mins*60>`; removed ineffective `--set lazy-load=1` from direct CLI args while keeping top-level JSON `"lazy_load": true`.
+- **Glimmer / DSV41 vision and companion R/W (`src/script/tune/strata_cfg.rs`, `src/script/companions.rs`, `src/script/mod.rs`)**:
+  - Matched real schemas: sync top-level `glimmer_mmproj` / `glimmer_vision_device` and `dsv41_mmproj` / `dsv41_vision_device` with `--mmproj` / `--vision-mode` in `args` / `args_written` (never writing legacy `vision` objects or `--vision <path>`); strip `--vision-resident` / `--vision-lazy` when disabling DSV41 vision.
+  - Extended `load_strata_config_companions` to extract `Glimmer Draft`, `Engram`, `DSpark-3`, and `DFly2.1` while ignoring `on`/`off`/`auto`/`none` toggles; updated import path absolutization and auxiliary-file filters for `--engram`, `--dspark-gguf`, `--dfly-model`, and `engram`/`dspark`/`dfly`/`dfly2`.
+- **Shape-aware KV / MTP / reasoning effort UI (`src/model_store.rs`, `src/ui/helpers/cache.rs`, `src/ui/library/health.rs`, `src/ui/tune/{model_strata,strata_config,strata_script}.rs`)**:
+  - Preserved `bf16`/`q8_0`/`q4_0` (mapping `int8 → q8_0`) on NemoChonk, added `auto`/`q5_0`/`q4_1`/`nvfp4` support on general paths, and allowed `--mtp auto`.
+  - Added `normalize_effort_for_strata_shape`, `strata_effort_choices`, `strata_effort_tooltip`, and `strata_cfg_shape_cached` (30s TTL) across model, config, and script tune panels; excluded non-Inkling shape engines from Inkling auto-recommendations and offload checks.
+- **Router normalization & renamed-model fallback (`src/router.rs`)**:
+  - Added `normalize_strata_request_body_for_model_with_shape` to strip NemoChonk refused keys (and `reasoning_budget` when closing thinking), preserve Glimmer `medium` and DSV41 `none/low/medium/high/max`, and strip `logprobs` on Glimmer/Hy4.
+  - Added `strata_shape_cache` (30s TTL) and `resolve_strata_shape_for_router` to resolve shapes from matched `strata-*.json` configs for renamed models.
+- **i18n & tests (`lang/en.json`, `src/script/tests/strata_tests.rs`, `src/system/tests.rs`, `src/router.rs`)**:
+  - Added 4 shape-specific `effort` tooltip translations (`lang/en.json`: 2,365 keys) and expanded regression tests for Glimmer/DSV41 vision/companions, NemoChonk `reasoning_budget`, and renamed-model shape overrides.
+
+---
+
 ## [v1.5.15] - 2026-12-22
 
 ### 简体中文

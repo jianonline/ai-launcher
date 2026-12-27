@@ -65,12 +65,16 @@ fn strata_supports_kv_offload(m: &LlamaModel) -> bool {
     let arch = m.arch.trim().to_ascii_lowercase();
     let name = m.name.trim().to_ascii_lowercase();
     let path = m.path.trim().to_ascii_lowercase();
-    !(arch.contains("qwen4")
-        || name.contains("qwen4")
-        || path.contains("qwen4")
-        || arch.contains("nemochonk")
-        || name.contains("nemochonk")
-        || path.contains("nemochonk"))
+    let any_has = |k: &str| arch.contains(k) || name.contains(k) || path.contains(k);
+    !(any_has("qwen4")
+        || any_has("nemochonk")
+        || any_has("glimmer")
+        || any_has("dsv41")
+        || any_has("deepseek41")
+        || any_has("deepseek-v4.1")
+        || any_has("hy4")
+        || any_has("ling32")
+        || any_has("ling-3.2"))
 }
 
 pub(crate) fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
@@ -403,7 +407,7 @@ pub fn audit_models(
         if eng == "strata" {
             let mtp_cur = m.params.mtp.trim();
             if !mtp_cur.is_empty()
-                && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "on" | "off")
+                && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "on" | "off" | "auto")
             {
                 broken_comps.push("MTP");
             }

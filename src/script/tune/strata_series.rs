@@ -122,6 +122,42 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
+    let is_glimmer = exe_low.contains("glimmer")
+        || matches!(arch_low.as_str(), "muse-glimmer" | "muse_glimmer" | "glimmer")
+        || low.contains("muse-glimmer")
+        || low.contains("muse_glimmer")
+        || low.contains("glimmer");
+    if is_glimmer {
+        const GLIMMER_BUILDS: &[&str] = &[
+            "GSQ-RCO-IQ3_S",
+            "GSQ-RCO-IQ3_XXS",
+            "GSQ-RCO-IQ2_S",
+            "GSQ-RCO-IQ2_XS",
+            "INT4-Q4_K",
+            "NVFP4",
+            "UD-Q8_K_XL",
+            "UD-Q6_K_XL",
+            "UD-Q5_K_XL",
+            "UD-Q4_K_XL",
+            "UD-Q4_K_M",
+            "UD-Q3_K_XL",
+            "UD-IQ3_XXS",
+            "UD-IQ2_XXS",
+        ];
+        let cli_build = GLIMMER_BUILDS
+            .iter()
+            .copied()
+            .find(|b| contains_ci(&combined, b));
+        return Some(StrataSeriesInfo {
+            series: "Muse-Glimmer 1.5 30B".to_string(),
+            component: "strata-glimmer".to_string(),
+            shape: "glimmer".to_string(),
+            engine_tag: "glimmer 专用".to_string(),
+            cli_family: Some("glimmer"),
+            cli_build,
+        });
+    }
+
     let is_inkling = exe_low.contains("inkling")
         || matches!(arch_low.as_str(), "inkling2" | "inkling2_loop")
         || low.contains("inkling");
@@ -144,17 +180,25 @@ pub fn identify_strata_series_from_fields(
     }
 
     let is_hy4 = exe_low.contains("hy4")
-        || matches!(arch_low.as_str(), "hy4flash" | "hy_v4_flash")
+        || matches!(arch_low.as_str(), "hy4flash" | "hy_v4_flash" | "hy4")
+        || low.contains("hy4.1-flash")
+        || low.contains("hy4.1_flash")
         || low.contains("hy4-flash")
         || low.contains("hy4_flash")
         || low.contains("hy4flash")
         || low.contains("hy_v4_flash");
     if is_hy4 {
-        let cli_build = ["SQ-64", "SQ-96", "SQ-128"]
+        let cli_build = ["IQ2_CH", "IQ2_AH", "Q4_K_M", "SQ-64", "SQ-96", "SQ-128"]
             .into_iter()
             .find(|b| contains_ci(&combined, b));
+        let is_v41 = low.contains("hy4.1")
+            || matches!(cli_build, Some("IQ2_CH" | "IQ2_AH" | "Q4_K_M"));
         return Some(StrataSeriesInfo {
-            series: "Hy4-Flash".to_string(),
+            series: if is_v41 {
+                "Hy4.1-Flash".to_string()
+            } else {
+                "Hy4-Flash".to_string()
+            },
             component: "strata-hy4".to_string(),
             shape: "hy4".to_string(),
             engine_tag: "hy4 专用".to_string(),
@@ -181,18 +225,35 @@ pub fn identify_strata_series_from_fields(
     }
 
     let is_dsv41 = exe_low.contains("dsv41")
-        || arch_low == "dsv41"
+        || matches!(arch_low.as_str(), "dsv41" | "deepseek41")
         || low.contains("deepseek-v4.1")
         || low.contains("deepseek_v4_1")
+        || low.contains("deepseek41")
         || low.contains("dsv41");
     if is_dsv41 {
+        let cli_build = [
+            "GSQ-RCO-IQ2_XXS",
+            "GSQ-RCO-IQ1_M",
+            "GSQ-RCO-IQ1_S",
+            "GSQ-RCO-2.25",
+            "GSQ-RCO-2.0",
+            "GSQ-RCO-1.75",
+            "GSQ-RCO-1.5",
+            "GSQ-RCO-1.25",
+        ]
+        .into_iter()
+        .find(|b| contains_ci(&combined, b));
         return Some(StrataSeriesInfo {
-            series: "DeepSeek-V4.1".to_string(),
+            series: if low.contains("flash") || cli_build.is_some() {
+                "DeepSeek-V4.1-Flash".to_string()
+            } else {
+                "DeepSeek-V4.1".to_string()
+            },
             component: "strata-dsv41".to_string(),
             shape: "dsv41".to_string(),
             engine_tag: "dsv41 专用".to_string(),
-            cli_family: Some("dsv41"),
-            cli_build: None,
+            cli_family: Some("deepseek41"),
+            cli_build,
         });
     }
 
@@ -201,9 +262,22 @@ pub fn identify_strata_series_from_fields(
         || low.contains("nemochonk")
         || low.contains("nemo-chonk");
     if is_nemochonk {
-        let cli_build = ["Ultra", "Compact", "UD-Q4_K_XL", "Q4_K_M", "BF16-MXFP4"]
-            .into_iter()
-            .find(|b| contains_ci(&combined, b));
+        let cli_build = [
+            "GSQ-RCO-IQ3_XXS",
+            "GSQ-RCO-IQ3_S",
+            "GSQ-RCO-IQ2_XXS",
+            "GSQ-RCO-IQ2_XS",
+            "GSQ-RCO-IQ2_S",
+            "CHiPS-Ultra",
+            "CHiPS-Compact",
+            "Ultra",
+            "Compact",
+            "UD-Q4_K_XL",
+            "Q4_K_M",
+            "BF16-MXFP4",
+        ]
+        .into_iter()
+        .find(|b| contains_ci(&combined, b));
         return Some(StrataSeriesInfo {
             series: "NemoChonk-Nano-95B-A7B".to_string(),
             component: "strata-nemochonk".to_string(),

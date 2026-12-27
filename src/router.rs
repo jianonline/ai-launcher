@@ -70,6 +70,8 @@ struct RouterInner {
     active: Mutex<Option<ActiveBackend>>,
     /// 常驻小模型当前运行档位（小写模型名 -> preset_tag），用于检测 @preset 切换。
     resident_presets: Mutex<std::collections::HashMap<String, Option<String>>>,
+    /// 重命名模型按安装目录 `strata-*.json` 反查 shape 的短时缓存（30s TTL）。
+    strata_shape_cache: Mutex<std::collections::HashMap<String, (Instant, String)>>,
     switching_to: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
     logs: Mutex<VecDeque<RouterLogEntry>>,
@@ -86,6 +88,7 @@ impl RouterInner {
             snapshot: Mutex::new(RouterSnapshot::default()),
             active: Mutex::new(None),
             resident_presets: Mutex::new(std::collections::HashMap::new()),
+            strata_shape_cache: Mutex::new(std::collections::HashMap::new()),
             switching_to: Mutex::new(None),
             last_error: Mutex::new(None),
             logs: Mutex::new(VecDeque::with_capacity(MAX_ROUTER_LOGS)),
@@ -636,6 +639,196 @@ fn normalize_strata_request_body(body: &[u8]) -> Option<Vec<u8>> {
         return serde_json::to_vec(&val).ok();
     }
     None
+}
+
+/// 路由转发前解析 Strata 模型的 shape 代号；若名称/路径已被用户重命名而无法直接识别，
+/// 则回退到已匹配的 `strata-*.json` 运行配置（30s 内存缓存避免热路径反复扫盘）。
+fn resolve_strata_shape_for_router(
+    inner: &RouterInner,
+    target: &LlamaModel,
+    strata_bin: &str,
+) -> String {
+    let direct = script::identify_strata_model(target)
+        .map(|si| si.shape)
+        .unwrap_or_default();
+    if !direct.is_empty() {
+        return direct;
+    }
+    let key = format!(
+        "{}|{}",
+        target.path.trim().to_ascii_lowercase(),
+        strata_bin.trim().to_ascii_lowercase()
+    );
+    let now = Instant::now();
+    {
+        let g = inner
+            .strata_shape_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, val)) = g.get(&key) {
+            if now.duration_since(*at) < Duration::from_secs(30) {
+                return val.clone();
+            }
+        }
+    }
+    let resolved = script::find_installed_strata_config_for_model(&target.path, strata_bin)
+        .and_then(|cfg| script::identify_strata_config(&cfg))
+        .map(|si| si.shape)
+        .unwrap_or_default();
+    {
+        let mut g = inner
+            .strata_shape_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.len() > 64 {
+            g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(120));
+        }
+        g.insert(key, (now, resolved.clone()));
+    }
+    resolved
+}
+
+/// 按具体 Strata 模型家族规范化转发请求体（Strata 0.2.38–0.2.44）：
+/// - NemoChonk：剥离引擎会 400 REFUSED 的惩罚/logit_bias/logprobs 参数，effort 映射至 `{low, high, max}`，
+///   并在关闭思考时同步剥离 `reasoning_budget`
+/// - Muse-Glimmer：剥离 `logprobs` / `logit_bias`，保留 `low/medium/high/xhigh`
+/// - DeepSeek-V4.1-Flash：保留 `none/low/medium/high/max`
+/// - Hy4.1-Flash：剥离 `logprobs`
+/// - 其余家族回退至默认 `normalize_strata_request_body`。
+#[cfg(test)]
+fn normalize_strata_request_body_for_model(body: &[u8], target: &LlamaModel) -> Option<Vec<u8>> {
+    normalize_strata_request_body_for_model_with_shape(body, target, None)
+}
+
+fn normalize_strata_request_body_for_model_with_shape(
+    body: &[u8],
+    target: &LlamaModel,
+    shape_override: Option<&str>,
+) -> Option<Vec<u8>> {
+    let direct_shape = script::identify_strata_model(target)
+        .map(|si| si.shape)
+        .unwrap_or_default();
+    let shape = if !direct_shape.is_empty() {
+        direct_shape
+    } else {
+        shape_override.unwrap_or("").to_string()
+    };
+    if !matches!(shape.as_str(), "nemochonk" | "glimmer" | "dsv41" | "hy4") {
+        return normalize_strata_request_body(body);
+    }
+    let mut val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    let mut changed = false;
+
+    let refused_keys: &[&str] = match shape.as_str() {
+        "nemochonk" => &[
+            "repetition_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+            "logit_bias",
+            "logprobs",
+            "top_logprobs",
+        ],
+        "glimmer" => &["logprobs", "logit_bias", "top_logprobs"],
+        "hy4" => &["logprobs", "top_logprobs"],
+        _ => &[],
+    };
+    for &k in refused_keys {
+        if obj.remove(k).is_some() {
+            changed = true;
+        }
+    }
+
+    if let Some(eff) = obj
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+    {
+        let low = eff.trim().to_ascii_lowercase();
+        let target_eff: Option<&str> = match shape.as_str() {
+            "nemochonk" => match low.as_str() {
+                "none" | "off" => {
+                    obj.remove("reasoning_effort");
+                    obj.remove("reasoning_budget");
+                    changed = true;
+                    None
+                }
+                "minimal" | "low" => Some("low"),
+                "medium" | "high" => Some("high"),
+                "max" | "xhigh" => Some("max"),
+                _ => None,
+            },
+            "glimmer" => match low.as_str() {
+                "none" | "off" => Some("off"),
+                "minimal" | "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
+                "max" | "xhigh" => Some("xhigh"),
+                _ => None,
+            },
+            "dsv41" => match low.as_str() {
+                "none" | "off" => Some("none"),
+                "minimal" | "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
+                "max" | "xhigh" => Some("max"),
+                _ => None,
+            },
+            _ => match low.as_str() {
+                "none" | "off" => Some("off"),
+                "minimal" | "low" => Some("low"),
+                "medium" | "high" => Some("high"),
+                "max" | "xhigh" => Some("xhigh"),
+                _ => None,
+            },
+        };
+        if let Some(mapped) = target_eff {
+            if eff != mapped {
+                obj.insert(
+                    "reasoning_effort".to_string(),
+                    serde_json::Value::String(mapped.to_string()),
+                );
+                changed = true;
+            }
+        }
+    } else {
+        let disable_top = obj.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false);
+        let disable_kwargs = obj
+            .get("chat_template_kwargs")
+            .and_then(|v| v.as_object())
+            .and_then(|m| m.get("enable_thinking"))
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        if disable_top || disable_kwargs {
+            match shape.as_str() {
+                "nemochonk" => {
+                    if obj.remove("reasoning_budget").is_some() {
+                        changed = true;
+                    }
+                }
+                "dsv41" => {
+                    obj.insert(
+                        "reasoning_effort".to_string(),
+                        serde_json::Value::String("none".to_string()),
+                    );
+                    changed = true;
+                }
+                _ => {
+                    obj.insert(
+                        "reasoning_effort".to_string(),
+                        serde_json::Value::String("off".to_string()),
+                    );
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        serde_json::to_vec(&val).ok()
+    } else {
+        None
+    }
 }
 
 /// 构造 OpenAI `/v1/models` 响应体。
@@ -1968,7 +2161,8 @@ fn handle_client(
             .and_then(|_| strip_model_preset_in_json_body(&oa_body, &target.name));
         let base_oa = rewritten_oa.as_deref().unwrap_or(&oa_body);
         let strata_oa = if eng_label == "strata" {
-            normalize_strata_request_body(base_oa)
+            let shape = resolve_strata_shape_for_router(&inner, &target, &snap.strata_bin);
+            normalize_strata_request_body_for_model_with_shape(base_oa, &target, Some(&shape))
         } else {
             None
         };
@@ -2009,7 +2203,8 @@ fn handle_client(
             .and_then(|_| strip_model_preset_in_json_body(&body, &target.name));
         let base_body = rewritten_body.as_deref().unwrap_or(&body);
         let strata_body = if eng_label == "strata" {
-            normalize_strata_request_body(base_body)
+            let shape = resolve_strata_shape_for_router(&inner, &target, &snap.strata_bin);
+            normalize_strata_request_body_for_model_with_shape(base_body, &target, Some(&shape))
         } else {
             None
         };
@@ -2915,5 +3110,80 @@ mod tests {
 
         assert!(normalize_strata_request_body(br#"{"model":"q4","enable_thinking":true}"#).is_none());
         assert!(normalize_strata_request_body(br#"{"model":"q4"}"#).is_none());
+    }
+
+    #[test]
+    fn test_normalize_strata_request_body_for_model_v0244() {
+        let nc = mk_model("NemoChonk-GSQ-RCO-IQ3_S", "nc.gguf", "strata");
+        let nc_in = br#"{"model":"nc","repetition_penalty":1.1,"frequency_penalty":0.2,"presence_penalty":0.1,"logit_bias":{"1":2},"logprobs":true,"top_logprobs":3,"reasoning_effort":"xhigh"}"#;
+        let nc_out: serde_json::Value =
+            serde_json::from_slice(&normalize_strata_request_body_for_model(nc_in, &nc).unwrap())
+                .unwrap();
+        for k in [
+            "repetition_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+            "logit_bias",
+            "logprobs",
+            "top_logprobs",
+        ] {
+            assert!(nc_out.get(k).is_none(), "NemoChonk 应剥离 {k}");
+        }
+        assert_eq!(nc_out["reasoning_effort"].as_str(), Some("max"));
+
+        let gl = mk_model("Muse-Glimmer-1.5-30B-INT4-Q4_K", "glimmer.gguf", "strata");
+        let gl_in = br#"{"model":"gl","logprobs":true,"logit_bias":{"1":2},"reasoning_effort":"medium"}"#;
+        let gl_out: serde_json::Value =
+            serde_json::from_slice(&normalize_strata_request_body_for_model(gl_in, &gl).unwrap())
+                .unwrap();
+        assert!(gl_out.get("logprobs").is_none());
+        assert!(gl_out.get("logit_bias").is_none());
+        assert_eq!(gl_out["reasoning_effort"].as_str(), Some("medium"));
+
+        let ds = mk_model("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S", "ds.gguf", "strata");
+        let ds_in = br#"{"model":"ds","reasoning_effort":"off"}"#;
+        let ds_out: serde_json::Value =
+            serde_json::from_slice(&normalize_strata_request_body_for_model(ds_in, &ds).unwrap())
+                .unwrap();
+        assert_eq!(ds_out["reasoning_effort"].as_str(), Some("none"));
+        assert!(normalize_strata_request_body_for_model(
+            br#"{"model":"ds","reasoning_effort":"max"}"#,
+            &ds
+        )
+        .is_none());
+
+        let hy = mk_model("Hy4.1-flash-IQ2_CH", "hy4.gguf", "strata");
+        let hy_out: serde_json::Value = serde_json::from_slice(
+            &normalize_strata_request_body_for_model(br#"{"model":"hy","logprobs":true}"#, &hy)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(hy_out.get("logprobs").is_none());
+
+        // NemoChonk 关闭思考时应同步剥离 reasoning_budget，且重命名模型可通过 shape_override 生效
+        let nc_off_out: serde_json::Value = serde_json::from_slice(
+            &normalize_strata_request_body_for_model(
+                br#"{"model":"nc","enable_thinking":false,"reasoning_budget":512}"#,
+                &nc,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(nc_off_out.get("reasoning_budget").is_none());
+        assert!(nc_off_out.get("reasoning_effort").is_none());
+
+        let renamed = mk_model("my-custom-model", "custom.gguf", "strata");
+        let renamed_out: serde_json::Value = serde_json::from_slice(
+            &normalize_strata_request_body_for_model_with_shape(
+                br#"{"model":"my-custom-model","reasoning_effort":"off","reasoning_budget":256,"repetition_penalty":1.2}"#,
+                &renamed,
+                Some("nemochonk"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(renamed_out.get("reasoning_effort").is_none());
+        assert!(renamed_out.get("reasoning_budget").is_none());
+        assert!(renamed_out.get("repetition_penalty").is_none());
     }
 }

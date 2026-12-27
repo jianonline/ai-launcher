@@ -292,9 +292,16 @@ impl App {
                         let is_qwen4 = si
                             .as_ref()
                             .is_some_and(|s| s.component.eq_ignore_ascii_case("strata-q4-lite"));
-                        let is_nemochonk = si
-                            .as_ref()
-                            .is_some_and(|s| s.component.eq_ignore_ascii_case("strata-nemochonk"));
+                        let is_other_shape = si.as_ref().is_some_and(|s| {
+                            matches!(
+                                s.component.to_ascii_lowercase().as_str(),
+                                "strata-nemochonk"
+                                    | "strata-glimmer"
+                                    | "strata-dsv41"
+                                    | "strata-hy4"
+                                    | "strata-ling32"
+                            )
+                        });
                         let has_gpu_vision = !self.edit_mmproj.trim().is_empty()
                             && !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
                             && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
@@ -305,8 +312,8 @@ impl App {
                             meta.as_ref(),
                             f64::from(total_vram),
                             true,
-                            !is_qwen4 && !is_nemochonk,
-                            !is_nemochonk,
+                            !is_qwen4 && !is_other_shape,
+                            !is_other_shape,
                         );
                         self.m_edit = rec;
                         dirty = true;
@@ -508,12 +515,18 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         for (val, lbl) in [
                             ("", i18n::t("引擎默认")),
+                            ("auto", "auto"),
                             ("int8", "int8"),
+                            ("q8_0", "q8_0"),
+                            ("q5_0", "q5_0"),
                             ("q4_0", "q4_0"),
+                            ("q4_1", "q4_1"),
                             ("k8v4", "k8v4"),
                             ("fp8", "fp8"),
                             ("k8v8", "k8v8"),
+                            ("nvfp4", "nvfp4"),
                             ("fp16", "fp16"),
+                            ("bf16", "bf16"),
                         ] {
                             let sel = if val.is_empty() {
                                 self.m_edit.kv.trim().is_empty()
@@ -918,22 +931,25 @@ impl App {
                             },
                         );
 
+                        let eff_shape = script::identify_strata_model(m)
+                            .map(|si| si.shape)
+                            .unwrap_or_default();
+                        let eff_tip = model_store::strata_effort_tooltip(&eff_shape);
                         tune_row(
                             ui,
                             lw,
                             i18n::t("推理强度 (--effort)"),
-                            i18n::t("strata launch 原生推理强度档位（off / low / high / xhigh；Strata 0.2.37 不接受 medium）"),
+                            i18n::t(eff_tip),
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    let cur_ef = model_store::normalize_strata_effort_str(&self.m_edit.reasoning_effort);
-                                    for (v, l) in [
-                                        ("", i18n::t("引擎默认")),
-                                        ("off", "off"),
-                                        ("low", "low"),
-                                        ("high", "high"),
-                                        ("xhigh", "xhigh"),
-                                    ] {
-                                        if theme::pill(ui, l, cur_ef == v).clicked() {
+                                    let cur_ef = model_store::normalize_effort_for_strata_shape(
+                                        &self.m_edit.reasoning_effort,
+                                        &eff_shape,
+                                    )
+                                    .unwrap_or_default();
+                                    for &(v, l) in model_store::strata_effort_choices(&eff_shape) {
+                                        let label = if v.is_empty() { i18n::t(l) } else { l };
+                                        if theme::pill(ui, label, cur_ef == v).clicked() {
                                             self.m_edit.reasoning_effort = v.to_string();
                                             dirty = true;
                                         }

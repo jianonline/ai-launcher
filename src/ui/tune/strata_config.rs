@@ -227,21 +227,23 @@ impl App {
                                 },
                             );
 
+                            let eff_shape = strata_cfg_shape_cached(ui.ctx(), &cfg_path);
+                            let eff_tip = model_store::strata_effort_tooltip(&eff_shape);
                             tune_row(
                                 ui,
                                 lw,
                                 i18n::t("推理强度 (effort)"),
-                                i18n::t("思考推理强度档位（off / low / high / xhigh；Strata 0.2.37 不接受 medium）"),
+                                i18n::t(eff_tip),
                                 |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        for (v, l) in [
-                                            ("", i18n::t("引擎默认")),
-                                            ("off", "off"),
-                                            ("low", "low"),
-                                            ("high", "high"),
-                                            ("xhigh", "xhigh"),
-                                        ] {
-                                            if theme::pill(ui, l, self.strata_extra_cfg.effort.trim().eq_ignore_ascii_case(v)).clicked() {
+                                        let cur_ef = model_store::normalize_effort_for_strata_shape(
+                                            &self.strata_extra_cfg.effort,
+                                            &eff_shape,
+                                        )
+                                        .unwrap_or_default();
+                                        for &(v, l) in model_store::strata_effort_choices(&eff_shape) {
+                                            let label = if v.is_empty() { i18n::t(l) } else { l };
+                                            if theme::pill(ui, label, cur_ef == v).clicked() {
                                                 self.strata_extra_cfg.effort = v.to_string();
                                             }
                                         }

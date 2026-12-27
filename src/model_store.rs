@@ -239,22 +239,103 @@ fn translate_kv_to_strata(kv: &str) -> String {
         "q4_0" | "k4v4" | "int4" => "q4_0".to_string(),
         "k8v4" => "k8v4".to_string(),
         "fp8" | "f8_e4m3" => "fp8".to_string(),
+        "bf16" | "q5_0" | "q4_1" | "nvfp4" | "auto" => kv.trim().to_ascii_lowercase(),
         _ => String::new(),
     }
 }
 
-/// 将 llama.cpp 的 reasoning_effort 规范化为 Strata 0.2.37 `strata launch --effort` 支持的值（off/low/high/xhigh）。
-pub(crate) fn normalize_effort_for_strata(raw: &str) -> Option<String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" => Some(String::new()),
-        "none" | "off" => Some("off".to_string()),
-        "minimal" | "low" => Some("low".to_string()),
-        "medium" | "high" => Some("high".to_string()),
-        "xhigh" | "max" => Some("xhigh".to_string()),
-        _ => None,
+/// 按 Strata shape 家族规范化 `reasoning_effort`（保留 Glimmer `medium`、DSV41 `none/medium/max`、NemoChonk `max`）。
+pub(crate) fn normalize_effort_for_strata_shape(raw: &str, shape: &str) -> Option<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return Some(String::new());
+    }
+    let mapped = match shape.trim().to_ascii_lowercase().as_str() {
+        "glimmer" => match low.as_str() {
+            "none" | "off" => "off",
+            "minimal" | "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "max" | "xhigh" => "xhigh",
+            _ => return None,
+        },
+        "dsv41" => match low.as_str() {
+            "none" | "off" => "none",
+            "minimal" | "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "max" | "xhigh" => "max",
+            _ => return None,
+        },
+        "nemochonk" => match low.as_str() {
+            "none" | "off" => "",
+            "minimal" | "low" => "low",
+            "medium" | "high" => "high",
+            "max" | "xhigh" => "max",
+            _ => return None,
+        },
+        _ => match low.as_str() {
+            "none" | "off" => "off",
+            "minimal" | "low" => "low",
+            "medium" | "high" => "high",
+            "xhigh" | "max" => "xhigh",
+            _ => return None,
+        },
+    };
+    Some(mapped.to_string())
+}
+
+/// 返回 Strata 指定 shape 家族支持的 `effort` 档位 `(value, label)`。
+pub(crate) fn strata_effort_choices(shape: &str) -> &'static [(&'static str, &'static str)] {
+    match shape.trim().to_ascii_lowercase().as_str() {
+        "glimmer" => &[
+            ("", "引擎默认"),
+            ("off", "off"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+        ],
+        "dsv41" => &[
+            ("", "引擎默认"),
+            ("none", "none"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("max", "max"),
+        ],
+        "nemochonk" => &[
+            ("", "引擎默认"),
+            ("low", "low"),
+            ("high", "high"),
+            ("max", "max"),
+        ],
+        _ => &[
+            ("", "引擎默认"),
+            ("off", "off"),
+            ("low", "low"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+        ],
     }
 }
 
+/// 返回 Strata 指定 shape 家族的 `effort` 提示文本 key。
+pub(crate) fn strata_effort_tooltip(shape: &str) -> &'static str {
+    match shape.trim().to_ascii_lowercase().as_str() {
+        "glimmer" => "推理强度档位（Muse-Glimmer 支持 off / low / medium / high / xhigh）",
+        "dsv41" => "推理强度档位（DeepSeek-V4.1-Flash 支持 none / low / medium / high / max）",
+        "nemochonk" => "推理强度档位（NemoChonk 支持 low / high / max；关闭思考请使用思考开关）",
+        _ => "推理强度档位（主引擎 / Qwen4 支持 off / low / high / xhigh）",
+    }
+}
+
+/// 将 llama.cpp 的 reasoning_effort 规范化为 Strata 主引擎/Qwen4 `strata launch --effort` 支持的值（off/low/high/xhigh）。
+pub(crate) fn normalize_effort_for_strata(raw: &str) -> Option<String> {
+    normalize_effort_for_strata_shape(raw, "")
+}
+
+#[allow(dead_code)]
 pub(crate) fn normalize_strata_effort_str(raw: &str) -> String {
     normalize_effort_for_strata(raw).unwrap_or_default()
 }
@@ -1032,16 +1113,18 @@ impl ModelStore {
         res.map(|s| (s, dropped))
     }
 
-    /// 加载后自愈历史脏字段（已退役的 qwen4_route、Strata 不再接受的 effort=medium、
-    /// 误写入文件路径的 --mtp、.strata 误配 llama 引擎、以及非标准端口字符串）。
+    /// 加载后自愈历史脏字段（已退役的 qwen4_route、按 shape 规范化的 reasoning_effort、
+    /// 误写入文件路径的 --mtp（允许 on/off/auto）、.strata 误配 llama 引擎、以及非标准端口字符串）。
     fn sanitize_loaded_store(store: &mut Self) {
-        fn sanitize_strata_params(p: &mut ModelParams) {
+        fn sanitize_strata_params(p: &mut ModelParams, shape: &str) {
             p.qwen4_route.clear();
-            p.reasoning_effort = normalize_strata_effort_str(&p.reasoning_effort);
+            p.reasoning_effort =
+                normalize_effort_for_strata_shape(&p.reasoning_effort, shape).unwrap_or_default();
             let mtp = p.mtp.trim();
             if !mtp.is_empty()
                 && !mtp.eq_ignore_ascii_case("on")
                 && !mtp.eq_ignore_ascii_case("off")
+                && !mtp.eq_ignore_ascii_case("auto")
             {
                 p.mtp.clear();
             }
@@ -1065,18 +1148,23 @@ impl ModelStore {
             }
             m.params.qwen4_route.clear();
             m.tuned.qwen4_route.clear();
+            let shape = crate::script::identify_strata_series_from_fields(
+                &m.arch, "", &m.name, &m.path,
+            )
+            .map(|si| si.shape)
+            .unwrap_or_default();
             if crate::script::resolve_engine(m) == "strata" {
-                sanitize_strata_params(&mut m.params);
-                sanitize_strata_params(&mut m.tuned);
+                sanitize_strata_params(&mut m.params, &shape);
+                sanitize_strata_params(&mut m.tuned, &shape);
             }
             if let Some(sp) = m.strata_profile.as_mut() {
-                sanitize_strata_params(&mut sp.params);
+                sanitize_strata_params(&mut sp.params, &shape);
             }
         }
         for p in &mut store.presets {
             p.params.qwen4_route.clear();
             if p.engine.trim().eq_ignore_ascii_case("strata") {
-                sanitize_strata_params(&mut p.params);
+                sanitize_strata_params(&mut p.params, "");
             }
         }
     }

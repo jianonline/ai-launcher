@@ -293,8 +293,9 @@ fn test_strata_modern_params_launch_and_config() {
     assert!(joined.contains("--gpu 0,1"), "{joined}");
     assert!(joined.contains("--api-key sk-custom-123"), "{joined}");
     assert!(!joined.contains("--no-api-key"), "{joined}");
-    assert!(joined.contains("--set lazy-load=1"), "{joined}");
-    assert!(joined.contains("--set idle-unload=60"), "{joined}");
+    assert!(!joined.contains("--set lazy-load=1"), "{joined}");
+    // UI 填 60 分钟 -> Strata 0.2.44 CLI 单位为秒（3600）
+    assert!(joined.contains("--set idle-unload=3600"), "{joined}");
     assert!(joined.contains("--set kv-resident=32768"), "{joined}");
 
     // no_api_key 优先于 api_key
@@ -1299,7 +1300,8 @@ fn test_strata_config_bom_and_equals_flag_and_clear_base_args() {
     assert!(reloaded.kv_offload.is_empty(), "清空 kv_offload 后重读应为空");
 
     let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
-    assert_eq!(raw["idle_unload_minutes"], 45);
+    assert_eq!(raw["idle_unload_s"], 2700);
+    assert!(raw.get("idle_unload_minutes").is_none());
     let user: Vec<&str> = raw["user_args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
     assert!(user.contains(&"--kv-dtype") && user.contains(&"fp8"), "{user:?}");
 
@@ -2494,6 +2496,370 @@ fn test_qwen4_q4_lite_full_path_main_exe_uses_max_context_flag() {
         .collect();
     assert!(uargs.contains(&"--max-context"), "expected --max-context, got {uargs:?}");
     assert!(!uargs.contains(&"--max-ctx"), "unexpected --max-ctx in {uargs:?}");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_strata_0244_new_families_kv_ctx_and_prompt_cache_spread() {
+    let gl = identify_strata_series_from_fields(
+        "muse-glimmer",
+        "component:strata-glimmer",
+        "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S",
+        r"E:\models\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+    )
+    .expect("should identify glimmer");
+    assert_eq!(gl.component, "strata-glimmer");
+    assert_eq!(gl.shape, "glimmer");
+    assert_eq!(gl.cli_family, Some("glimmer"));
+    assert_eq!(gl.cli_build, Some("GSQ-RCO-IQ3_S"));
+
+    let ds = identify_strata_series_from_fields(
+        "deepseek41",
+        "component:strata-dsv41",
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S",
+        r"E:\models\DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf",
+    )
+    .expect("should identify dsv41");
+    assert_eq!(ds.component, "strata-dsv41");
+    assert_eq!(ds.cli_family, Some("deepseek41"));
+    assert_eq!(ds.cli_build, Some("GSQ-RCO-IQ1_S"));
+
+    let hy = identify_strata_series_from_fields(
+        "hy4flash",
+        "component:strata-hy4",
+        "Hy4.1-flash-IQ2_CH",
+        r"E:\models\Hy4.1-flash-IQ2_CH-00001-of-00002.gguf",
+    )
+    .expect("should identify hy4.1");
+    assert_eq!(hy.series, "Hy4.1-Flash");
+    assert_eq!(hy.component, "strata-hy4");
+    assert_eq!(hy.cli_family, Some("hy4-flash"));
+    assert_eq!(hy.cli_build, Some("IQ2_CH"));
+
+    let nc = identify_strata_series_from_fields(
+        "nemochonk",
+        "component:strata-nemochonk",
+        "NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S",
+        r"E:\models\NemoChonk-Nano-95B-A7B-GSQ-RCO-IQ3_S.gguf",
+    )
+    .expect("should identify nemochonk gsq-rco");
+    assert_eq!(nc.cli_build, Some("GSQ-RCO-IQ3_S"));
+
+    assert!(crate::system::is_known_strata_arch("muse-glimmer"));
+    assert!(crate::system::is_known_strata_arch("deepseek41"));
+    assert_eq!(
+        crate::system::strata_shape_display_name("glimmer"),
+        "Muse-Glimmer 1.5 30B (glimmer)"
+    );
+
+    // 伴生文件识别：不得把 Engram / DSpark-3 / DFly2.1 当主模型
+    assert!(is_auxiliary_model_file(Path::new(
+        "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"
+    )));
+    assert!(is_auxiliary_model_file(Path::new(
+        "dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf"
+    )));
+    assert!(is_auxiliary_model_file(Path::new(
+        "Hy4.1-flash-DFly2.1-Q8_0.gguf"
+    )));
+
+    // 验证 Glimmer 配置保存：写入 --max-context 与 --kv nvfp4，剥离 --prompt-cache-spread 与 Inkling flag
+    let Some(td) = test_tmp_dir("strata_0244_glimmer_cfg") else {
+        return;
+    };
+    let cfg = td.join("strata-glimmer.json");
+    let raw = serde_json::json!({
+        "exe": "component:strata-glimmer",
+        "arch": "muse-glimmer",
+        "model_name": "glimmer-iq3_s",
+        "args": ["--model", td.join("glimmer.gguf").display().to_string(), "--prompt-cache-spread"],
+        "user_args": ["--prompt-cache-spread", "--turbo"]
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let mut sp = load_strata_params_from_config(&cfg).unwrap();
+    sp.context = "65536".to_string();
+    sp.kv = "nvfp4".to_string();
+    sp.turbo = "turbo".to_string();
+    let ignored = save_strata_params_to_config(&cfg, &sp).unwrap();
+    assert!(!ignored.is_empty(), "glimmer 不应接受 Inkling --turbo");
+    let updated: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let uargs: Vec<&str> = updated["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(uargs.contains(&"--ctx"), "{uargs:?}");
+    assert!(uargs.contains(&"--kv") && uargs.contains(&"nvfp4"), "{uargs:?}");
+    assert!(!uargs.contains(&"--prompt-cache-spread"), "{uargs:?}");
+    assert!(!uargs.contains(&"--turbo"), "{uargs:?}");
+
+    // 验证 Hy4.1 GGUF 使用 --max-context 与 --kv int8
+    let hy_cfg = td.join("strata-hy41.json");
+    let hy_raw = serde_json::json!({
+        "exe": "component:strata-hy4",
+        "arch": "hy4flash",
+        "model_name": "hy4.1-flash-iq2_ch",
+        "args": ["--model", td.join("hy4.1.gguf").display().to_string()],
+        "user_args": []
+    });
+    std::fs::write(&hy_cfg, serde_json::to_string_pretty(&hy_raw).unwrap()).unwrap();
+    let mut hp = load_strata_params_from_config(&hy_cfg).unwrap();
+    hp.context = "131072".to_string();
+    hp.kv = "int8".to_string();
+    save_strata_params_to_config(&hy_cfg, &hp).unwrap();
+    let hy_upd: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
+    let hu: Vec<&str> = hy_upd["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(hu.contains(&"--max-context"), "{hu:?}");
+    assert!(hu.contains(&"--kv") && hu.contains(&"int8"), "{hu:?}");
+
+    // 导入路径绝对化支持 --engram / --dspark-gguf / --dfly-model
+    let eg = td.join("engram.gguf");
+    let dsp = td.join("dspark.gguf");
+    let dfly = td.join("dfly.gguf");
+    std::fs::write(&eg, b"x").unwrap();
+    std::fs::write(&dsp, b"x").unwrap();
+    std::fs::write(&dfly, b"x").unwrap();
+    let bat = "@echo off\r\nset \"DIR=%~dp0\"\r\nstrata.exe --engram \"%DIR%engram.gguf\" --dspark-gguf \"%DIR%dspark.gguf\" --dfly-model \"%DIR%dfly.gguf\"\r\n";
+    let abs = absolutize_imported_script_paths(bat, &td);
+    assert!(!abs.contains("%DIR%"), "{abs}");
+    assert!(!abs.contains("%~dp0"), "{abs}");
+
+    // 验证 NemoChonk bf16/q8_0/max 与 Glimmer medium 不会被全局归一化压扁或误删
+    let mut nc_m = crate::model_store::LlamaModel {
+        name: "NemoChonk-GSQ-RCO-IQ3_S".to_string(),
+        path: r"E:\models\NemoChonk-GSQ-RCO-IQ3_S.gguf".to_string(),
+        arch: "nemochonk".to_string(),
+        engine: "strata".to_string(),
+        ..Default::default()
+    };
+    nc_m.params.kv = "bf16".to_string();
+    nc_m.params.reasoning_effort = "max".to_string();
+    nc_m.params.mtp = "auto".to_string();
+    nc_m.params.extra = "--prompt-cache-spread".to_string();
+    let nc_args = launch::build_strata_direct_args(&nc_m, "8192", false).join(" ");
+    assert!(nc_args.contains("--kv bf16"), "{nc_args}");
+    assert!(nc_args.contains("--effort max"), "{nc_args}");
+    assert!(nc_args.contains("--mtp auto"), "{nc_args}");
+    assert!(!nc_args.contains("--prompt-cache-spread"), "{nc_args}");
+
+    nc_m.params.kv = "int8".to_string();
+    let nc_args2 = launch::build_strata_direct_args(&nc_m, "8192", false).join(" ");
+    assert!(nc_args2.contains("--kv q8_0"), "{nc_args2}");
+
+    let mut gl_m = crate::model_store::LlamaModel {
+        name: "Muse-Glimmer-1.5-30B-INT4-Q4_K".to_string(),
+        path: r"E:\models\glimmer.gguf".to_string(),
+        arch: "muse-glimmer".to_string(),
+        engine: "strata".to_string(),
+        ..Default::default()
+    };
+    gl_m.params.reasoning_effort = "medium".to_string();
+    let gl_args = launch::build_strata_direct_args(&gl_m, "8192", false).join(" ");
+    assert!(gl_args.contains("--effort medium"), "{gl_args}");
+
+    // 主引擎 Qwen3.8 仍保留手动传入的 --prompt-cache-spread
+    let mut main_m = crate::model_store::LlamaModel {
+        name: "Qwen3.8-Flash-Next".to_string(),
+        path: r"E:\models\qwen38.strata".to_string(),
+        arch: "qwen4exp".to_string(),
+        engine: "strata".to_string(),
+        ..Default::default()
+    };
+    main_m.params.extra = "--prompt-cache-spread".to_string();
+    let main_args = launch::build_strata_direct_args(&main_m, "8192", false).join(" ");
+    assert!(main_args.contains("--prompt-cache-spread"), "{main_args}");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_strata_glimmer_dsv41_vision_and_companions() {
+    let td = std::env::temp_dir().join(format!(
+        "ai_launcher_glimmer_dsv41_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+
+    // 1. Glimmer 真实配置 schema：glimmer_mmproj / glimmer_vision_device / --mmproj / --vision-mode，绝不写 vision 对象
+    let gl_cfg = td.join("strata-glimmer-int4-q4_k.json");
+    let gl_mm = td.join("mmproj-glimmer.gguf");
+    let gl_draft = td.join("dflash-glimmer.gguf");
+    std::fs::write(&gl_mm, b"mm").unwrap();
+    std::fs::write(&gl_draft, b"dr").unwrap();
+    std::fs::write(
+        &gl_cfg,
+        serde_json::json!({
+            "exe": "component:strata-glimmer",
+            "arch": "muse-glimmer",
+            "family": "glimmer",
+            "glimmer_mmproj": gl_mm.display().to_string(),
+            "glimmer_vision_device": "cpu",
+            "glimmer_draft": gl_draft.display().to_string(),
+            "args": [
+                "--model", "E:\\models\\glimmer.gguf",
+                "--ctx", "131072",
+                "--mmproj", gl_mm.display().to_string(),
+                "--vision-mode", "cpu"
+            ],
+            "args_written": [
+                "--model", "E:\\models\\glimmer.gguf",
+                "--ctx", "131072",
+                "--mmproj", gl_mm.display().to_string(),
+                "--vision-mode", "cpu"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let vis = load_strata_vision_from_config(&gl_cfg).unwrap();
+    assert!(vis.enabled);
+    assert_eq!(vis.mmproj, gl_mm.display().to_string());
+    assert!(!vis.gpu);
+
+    let comps = load_strata_config_companions(&gl_cfg);
+    assert!(
+        comps.iter().any(|(lbl, p, ok)| lbl == "Glimmer Draft" && p == &gl_draft.display().to_string() && *ok),
+        "{comps:?}"
+    );
+    assert!(
+        comps.iter().any(|(lbl, p, ok)| lbl == "视觉" && p == &gl_mm.display().to_string() && *ok),
+        "{comps:?}"
+    );
+
+    let gl_mm_new = td.join("mmproj-glimmer-q8.gguf");
+    save_strata_vision_to_config(
+        &gl_cfg,
+        &StrataVisionConfig {
+            enabled: true,
+            mmproj: gl_mm_new.display().to_string(),
+            gpu: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gl_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&gl_cfg).unwrap()).unwrap();
+    assert!(gl_v.get("vision").is_none(), "Glimmer 不应写入旧版 vision 对象: {gl_v}");
+    assert_eq!(gl_v["glimmer_mmproj"].as_str(), Some(gl_mm_new.display().to_string().as_str()));
+    assert_eq!(gl_v["glimmer_vision_device"].as_str(), Some("gpu"));
+    let ga: Vec<&str> = gl_v["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(ga.contains(&"--mmproj") && ga.contains(&"--vision-mode") && ga.contains(&"gpu"), "{ga:?}");
+    assert!(!ga.contains(&"--vision"), "{ga:?}");
+    assert_eq!(gl_v["args"], gl_v["args_written"]);
+
+    save_strata_vision_to_config(
+        &gl_cfg,
+        &StrataVisionConfig {
+            enabled: false,
+            mmproj: gl_mm_new.display().to_string(),
+            gpu: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gl_off: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&gl_cfg).unwrap()).unwrap();
+    assert!(gl_off.get("glimmer_mmproj").is_none());
+    assert!(gl_off.get("glimmer_vision_device").is_none());
+    assert!(gl_off.get("vision").is_none());
+    let ga_off: Vec<&str> = gl_off["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!ga_off.contains(&"--mmproj") && !ga_off.contains(&"--vision-mode"), "{ga_off:?}");
+
+    // 2. DSV41 视觉与伴随组件（Engram / DSpark-3）及 Hy4 DFly2.1
+    let ds_cfg = td.join("strata-dsv41.json");
+    let ds_mm = td.join("mmproj-dsv41.gguf");
+    let ds_eg = td.join("engram.gguf");
+    let ds_sp = td.join("dspark.gguf");
+    std::fs::write(&ds_mm, b"mm").unwrap();
+    std::fs::write(&ds_eg, b"eg").unwrap();
+    std::fs::write(&ds_sp, b"sp").unwrap();
+    std::fs::write(
+        &ds_cfg,
+        serde_json::json!({
+            "exe": "component:strata-dsv41",
+            "arch": "deepseek41",
+            "family": "dsv41",
+            "dsv41_engram": ds_eg.display().to_string(),
+            "dsv41_dspark": ds_sp.display().to_string(),
+            "dsv41_mmproj": ds_mm.display().to_string(),
+            "dsv41_vision_device": "gpu",
+            "args": [
+                "--model", "E:\\models\\dsv41.gguf",
+                "--mmproj", ds_mm.display().to_string(),
+                "--vision-mode", "gpu",
+                "--vision-resident"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ds_vis = load_strata_vision_from_config(&ds_cfg).unwrap();
+    assert!(ds_vis.enabled && ds_vis.gpu);
+    assert_eq!(ds_vis.mmproj, ds_mm.display().to_string());
+    let ds_comps = load_strata_config_companions(&ds_cfg);
+    assert!(ds_comps.iter().any(|(l, _, ok)| l == "Engram" && *ok), "{ds_comps:?}");
+    assert!(ds_comps.iter().any(|(l, _, ok)| l == "DSpark-3" && *ok), "{ds_comps:?}");
+
+    save_strata_vision_to_config(
+        &ds_cfg,
+        &StrataVisionConfig {
+            enabled: false,
+            mmproj: ds_mm.display().to_string(),
+            gpu: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ds_off: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ds_cfg).unwrap()).unwrap();
+    assert!(ds_off.get("dsv41_mmproj").is_none());
+    assert!(ds_off.get("dsv41_vision_device").is_none());
+    assert!(ds_off.get("vision").is_none());
+    let da_off: Vec<&str> = ds_off["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!da_off.contains(&"--vision-resident") && !da_off.contains(&"--mmproj"), "{da_off:?}");
+
+    let hy_cfg = td.join("strata-hy4.json");
+    let dfly = td.join("dfly21.gguf");
+    std::fs::write(&dfly, b"df").unwrap();
+    std::fs::write(
+        &hy_cfg,
+        serde_json::json!({
+            "exe": "component:strata-hy4",
+            "arch": "hy4flash",
+            "args": ["--model", "E:\\models\\hy4.gguf", "--dfly-model", dfly.display().to_string()]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hy_comps = load_strata_config_companions(&hy_cfg);
+    assert!(hy_comps.iter().any(|(l, p, ok)| l == "DFly2.1" && p == &dfly.display().to_string() && *ok), "{hy_comps:?}");
+
+    // DSV41 --dspark off / --draft off 不应被误列为缺失伴随文件
+    let off_cfg = td.join("strata-dsv41-off.json");
+    std::fs::write(
+        &off_cfg,
+        serde_json::json!({
+            "exe": "component:strata-dsv41",
+            "arch": "deepseek41",
+            "dsv41_dspark": "off",
+            "args": ["--model", "E:\\models\\dsv41.gguf", "--dspark", "off"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let off_comps = load_strata_config_companions(&off_cfg);
+    assert!(!off_comps.iter().any(|(l, _, _)| l == "DSpark-3"), "{off_comps:?}");
 
     let _ = std::fs::remove_dir_all(&td);
 }

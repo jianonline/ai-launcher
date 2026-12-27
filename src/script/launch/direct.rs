@@ -26,19 +26,36 @@ fn llama_kv_is_quantized(kv: &str) -> bool {
     !s.is_empty() && !matches!(s.as_str(), "f32" | "f16" | "bf16")
 }
 
-/// 跨引擎切换时把 KV cache 类型规范化为 Strata 认识的值（不兼容项直接跳过）。
+/// 跨引擎切换时把 KV cache 类型规范化为 Strata 认识的值（保留 NemoChonk 原生 bf16/q8_0 与 Glimmer 原生 auto/q5_0/q4_1/nvfp4）。
+fn sanitize_strata_kv_for_model(raw: &str, is_nemochonk: bool) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if is_nemochonk {
+        return match s.as_str() {
+            "bf16" | "q8_0" | "q4_0" => Some(s),
+            "int8" => Some("q8_0".to_string()),
+            _ => None,
+        };
+    }
+    sanitize_strata_kv(&s)
+}
+
 fn sanitize_strata_kv(raw: &str) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
         return None;
     }
     match s.as_str() {
-        "int8" | "q4_0" | "k8v4" | "fp8" | "k8v8" | "fp16" => Some(s),
+        "int8" | "q4_0" | "k8v4" | "fp8" | "k8v8" | "fp16" | "auto" | "q5_0" | "q4_1" | "nvfp4" => {
+            Some(s)
+        }
         "f16" => Some("fp16".to_string()),
         "f8_e4m3" => Some("fp8".to_string()),
         "q8_0" => Some("int8".to_string()),
         "k4v4" | "int4" => Some("q4_0".to_string()),
-        "bf16" | "q5_0" | "q5_1" | "q4_1" | "iq4_nl" | "f32" => None,
+        "bf16" | "q5_1" | "iq4_nl" | "f32" => None,
         _ => Some(s),
     }
 }
@@ -1172,6 +1189,11 @@ pub(in crate::script) fn infer_strata_family_model(
     match (si.cli_family, si.cli_build) {
         (Some("qwen4-35b-a3b"), Some(build)) => Some(("qwen4-35b-a3b", build)),
         (Some("inkling-2-mini"), Some(build)) if is_gguf => Some(("inkling-2-mini", build)),
+        (Some("glimmer"), Some(build)) if is_gguf => Some(("glimmer", build)),
+        (Some("deepseek41"), Some(build)) if is_gguf => Some(("deepseek41", build)),
+        (Some("hy4-flash"), Some(build)) if is_gguf => Some(("hy4-flash", build)),
+        (Some("nemochonk"), Some(build)) if is_gguf => Some(("nemochonk", build)),
+        (Some("ling-3.2-air"), Some(build)) if is_gguf => Some(("ling-3.2-air", build)),
         _ => None,
     }
 }
@@ -1279,7 +1301,19 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
             args.push(v.to_string());
         }
     };
-    if let Some(kv) = sanitize_strata_kv(&m.params.kv) {
+    let si_now = super::tune::identify_strata_series_from_fields(&m.arch, "", &m.name, &m.path);
+    let shape_now = si_now.as_ref().map(|s| s.shape.as_str()).unwrap_or("");
+    let is_nemochonk = shape_now == "nemochonk";
+    if matches!(
+        shape_now,
+        "glimmer" | "dsv41" | "hy4" | "nemochonk" | "ling32" | "inkling2"
+    ) {
+        extra_tokens.retain(|t| {
+            let low = t.to_ascii_lowercase();
+            low != "--prompt-cache-spread" && !low.starts_with("--prompt-cache-spread=")
+        });
+    }
+    if let Some(kv) = sanitize_strata_kv_for_model(&m.params.kv, is_nemochonk) {
         args.push("--kv".into());
         args.push(kv);
     }
@@ -1293,17 +1327,21 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
     push_opt(&mut args, "--draft", &m.params.draft);
     push_opt(&mut args, "--draft-vocab", &m.params.draft_vocab);
     let mtp_v = m.params.mtp.trim().to_ascii_lowercase();
-    if matches!(mtp_v.as_str(), "on" | "off") {
+    if matches!(mtp_v.as_str(), "on" | "off" | "auto") {
         args.push("--mtp".into());
         args.push(mtp_v);
     }
-    // `strata launch` 原生支持 `--thinking on|off` 与 `--effort off|low|high|xhigh`。
+    // `strata launch` 原生支持 `--thinking on|off` 与按家族区分的 `--effort`。
     let thinking = m.params.reasoning.trim().to_ascii_lowercase();
     if matches!(thinking.as_str(), "on" | "off") {
         args.push("--thinking".into());
         args.push(thinking);
     }
-    let effort_arg = crate::model_store::normalize_strata_effort_str(&m.params.reasoning_effort);
+    let effort_arg = crate::model_store::normalize_effort_for_strata_shape(
+        &m.params.reasoning_effort,
+        shape_now,
+    )
+    .unwrap_or_default();
     if !effort_arg.is_empty() {
         args.push("--effort".into());
         args.push(effort_arg);
@@ -1366,10 +1404,7 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         args.push("--set".into());
         args.push("STRATA_INK_KV_PREALLOC=1".into());
     }
-    if m.params.lazy_load {
-        args.push("--set".into());
-        args.push("lazy-load=1".into());
-    }
+    // Strata 0.2.44 `runner.py` / `cli.py` 已无 `--set lazy-load=1`（仅支持运行配置 JSON 顶层 `"lazy_load": true` 或 `server.py --lazy`）
     let kvo = m.params.kv_offload.trim();
     if !kvo.is_empty() {
         args.push("--set".into());
@@ -1377,8 +1412,11 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
     }
     let idle = m.params.idle_unload.trim();
     if !idle.is_empty() {
-        args.push("--set".into());
-        args.push(format!("idle-unload={}", idle));
+        // Strata 0.2.44 `runner.py` 映射 `--idle-unload` -> `idle_unload_s`（单位：秒）
+        if let Ok(mins) = idle.parse::<u64>() {
+            args.push("--set".into());
+            args.push(format!("idle-unload={}", mins.saturating_mul(60)));
+        }
     }
     let kvr = m.params.kv_resident.trim();
     if !kvr.is_empty() {

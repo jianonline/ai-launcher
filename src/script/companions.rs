@@ -171,6 +171,7 @@ pub fn is_ram_table_companion_path(path: &str) -> bool {
         || name.contains("n-gram")
         || name.contains("n_gram")
         || name.contains("ngrm")
+        || name.contains("engram")
         || name
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|t| t == "ple")
@@ -324,6 +325,10 @@ fn is_noise_token(tok: &str) -> bool {
             | "companions"
             | "draft"
             | "shared"
+            | "engram"
+            | "dspark"
+            | "dfly"
+            | "dfly2"
     )
 }
 
@@ -354,6 +359,8 @@ fn detect_family_in_text(text_low: &str) -> Option<String> {
         ("llama3", "llama3"),
         ("llama2", "llama2"),
         ("deepseek", "deepseek"),
+        ("deepseek41", "deepseek"),
+        ("dsv41", "deepseek"),
         ("glm5", "glm5"),
         ("glm4.5", "glm4"),
         ("glm4", "glm4"),
@@ -368,6 +375,12 @@ fn detect_family_in_text(text_low: &str) -> Option<String> {
         ("step3", "step"),
         ("step2", "step"),
         ("hunyuan", "hunyuan"),
+        ("hy4", "hunyuan"),
+        ("muse-glimmer", "glimmer"),
+        ("muse_glimmer", "glimmer"),
+        ("glimmer", "glimmer"),
+        ("ling3.2", "ling32"),
+        ("ling32", "ling32"),
         ("inkling", "inkling"),
         ("olmo", "olmo"),
         ("smollm", "smollm"),

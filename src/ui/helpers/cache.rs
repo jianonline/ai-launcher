@@ -943,6 +943,15 @@ fn strata_cfg_legacy_q4_cell() -> &'static std::sync::Mutex<StrataCfgLegacyQ4Map
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+type StrataCfgShapeMap = std::collections::HashMap<String, (std::time::Instant, String)>;
+
+fn strata_cfg_shape_cell() -> &'static std::sync::Mutex<StrataCfgShapeMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<StrataCfgShapeMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) fn invalidate_strata_cfg_companions_cache(cfg_path: &std::path::Path) {
     use std::sync::atomic::Ordering;
     let key = cfg_path.display().to_string();
@@ -955,6 +964,70 @@ pub(crate) fn invalidate_strata_cfg_companions_cache(cfg_path: &std::path::Path)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
+    strata_cfg_shape_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+/// 异步后台缓存 Strata JSON 识别出的 shape 代号（30 秒 TTL），避免调参页每帧同步读盘解析 JSON。
+pub(crate) fn strata_cfg_shape_cached(ctx: &egui::Context, cfg_path: &std::path::Path) -> String {
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = cfg_path.display().to_string();
+    if key.is_empty() {
+        return String::new();
+    }
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = strata_cfg_shape_cell();
+    let now = Instant::now();
+    let mut cached = String::new();
+    let mut stale = true;
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, val)) = g.get(&key) {
+            cached = val.clone();
+            if now.duration_since(*at) < Duration::from_secs(30) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if start {
+            let gen = STRATA_CFG_COMPANIONS_GEN.load(Ordering::Acquire);
+            let p_owned = cfg_path.to_path_buf();
+            let k_owned = key;
+            let ctx2 = ctx.clone();
+            enqueue_cache_job(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(k_owned.clone()),
+                };
+                let val = script::identify_strata_config(&p_owned)
+                    .map(|si| si.shape)
+                    .unwrap_or_default();
+                let ts = Instant::now();
+                {
+                    let mut g = strata_cfg_shape_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if STRATA_CFG_COMPANIONS_GEN.load(Ordering::Acquire) == gen {
+                        evict_if_over_cap(&mut g, 128, |(t, _)| ts.duration_since(*t) < Duration::from_secs(120));
+                        g.insert(k_owned, (ts, val));
+                    }
+                }
+                notify_cache_repaint(&ctx2);
+            });
+        }
+    }
+    cached
 }
 
 /// 异步后台缓存 Strata JSON 是否指向旧版 `strata-q4-lite`（30 秒 TTL），避免调参页每帧同步读盘解析 JSON。
