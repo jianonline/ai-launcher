@@ -1498,12 +1498,10 @@ pub fn parse_quick_chat_json(body: &str, elapsed_ms: u64) -> Result<QuickChatRep
         .and_then(|t| t.get("predicted_per_second"))
         .and_then(|n| n.as_f64())
         .filter(|x| x.is_finite() && *x > 0.0)
-        .or_else(|| {
-            if completion_tokens > 0 && elapsed_ms > 0 {
-                Some(completion_tokens as f64 / (elapsed_ms as f64 / 1000.0))
-            } else {
-                None
-            }
+        .or(if completion_tokens > 0 && elapsed_ms > 0 {
+            Some(completion_tokens as f64 / (elapsed_ms as f64 / 1000.0))
+        } else {
+            None
         });
     let prompt_tps = v
         .get("timings")
