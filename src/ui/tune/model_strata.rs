@@ -117,10 +117,16 @@ impl App {
                         trimmed.ngram = trimmed.ngram.trim().to_string();
                         trimmed.api_key = trimmed.api_key.trim().to_string();
                         trimmed.reasoning = trimmed.reasoning.trim().to_ascii_lowercase();
-                        trimmed.reasoning_effort =
-                            model_store::normalize_strata_effort_str(&trimmed.reasoning_effort);
+                        let eff_shape = script::identify_strata_model(m)
+                            .map(|si| si.shape)
+                            .unwrap_or_default();
+                        trimmed.reasoning_effort = model_store::normalize_effort_for_strata_shape(
+                            &trimmed.reasoning_effort,
+                            &eff_shape,
+                        )
+                        .unwrap_or_default();
                         let mtp_v = trimmed.mtp.trim().to_ascii_lowercase();
-                        trimmed.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+                        trimmed.mtp = if matches!(mtp_v.as_str(), "on" | "off" | "auto") {
                             mtp_v
                         } else {
                             String::new()
@@ -1049,6 +1055,15 @@ impl App {
                                     dirty = true;
                                 }
                             });
+                            if !self.m_edit.no_api_key
+                                && !self.m_edit.api_key.trim().is_empty()
+                                && !script::valid_api_key(&self.m_edit.api_key)
+                            {
+                                ui.colored_label(
+                                    theme::readable_accent(theme::ERR, dark),
+                                    i18n::t("API Key 不能包含空格、引号或特殊符号"),
+                                );
+                            }
                             if !self.config.strata_api_key.trim().is_empty() {
                                 ui.add(
                                     egui::Label::new(
@@ -1224,14 +1239,32 @@ impl App {
                 candidate.ngram = candidate.ngram.trim().to_string();
                 candidate.api_key = candidate.api_key.trim().to_string();
                 candidate.reasoning = candidate.reasoning.trim().to_string();
-                candidate.reasoning_effort = model_store::normalize_strata_effort_str(&candidate.reasoning_effort);
+                let eff_shape = script::identify_strata_model(m)
+                    .map(|si| si.shape)
+                    .unwrap_or_default();
+                candidate.reasoning_effort = model_store::normalize_effort_for_strata_shape(
+                    &candidate.reasoning_effort,
+                    &eff_shape,
+                )
+                .unwrap_or_default();
                 let mtp_v = candidate.mtp.trim().to_ascii_lowercase();
-                candidate.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+                candidate.mtp = if matches!(mtp_v.as_str(), "on" | "off" | "auto") {
                     mtp_v
                 } else {
                     String::new()
                 };
                 candidate.qwen4_route.clear();
+                let ctx_ok = candidate.ctx.is_empty()
+                    || script::ctx_label_tokens(&candidate.ctx).is_some()
+                    || candidate.ctx.parse::<u64>().is_ok_and(|n| n > 0);
+                let par_ok = candidate.parallel.is_empty()
+                    || candidate
+                        .parallel
+                        .parse::<u32>()
+                        .is_ok_and(|n| (1..=64).contains(&n));
+                let kvr_ok = candidate.kv_resident.is_empty()
+                    || script::ctx_label_tokens(&candidate.kv_resident).is_some()
+                    || candidate.kv_resident.parse::<u64>().is_ok_and(|n| n > 0);
                 let idle_ok = candidate.idle_unload.is_empty()
                     || candidate.idle_unload.parse::<u64>().is_ok();
                 let rk_ok = candidate.ram_keep_gib.is_empty()
@@ -1239,6 +1272,7 @@ impl App {
                         .ram_keep_gib
                         .parse::<f64>()
                         .is_ok_and(|n| n.is_finite() && n > 0.0);
+                let api_ok = candidate.no_api_key || script::valid_api_key(&candidate.api_key);
                 let live_params = self
                     .model_store
                     .models
@@ -1246,79 +1280,113 @@ impl App {
                     .find(|x| x.name == m.name)
                     .map(|x| x.params.clone())
                     .unwrap_or_else(|| m.params.clone());
+                let mut err_msg: Option<&str> = None;
+                if !ctx_ok {
+                    candidate.ctx = live_params.ctx.clone();
+                    if dirty {
+                        err_msg.get_or_insert(i18n::t("上下文需为正整数或如 128k"));
+                    }
+                }
+                if !par_ok {
+                    candidate.parallel = live_params.parallel.clone();
+                    if dirty {
+                        err_msg.get_or_insert(i18n::t("并行槽需为 1~64 整数"));
+                    }
+                }
+                if !kvr_ok {
+                    candidate.kv_resident = live_params.kv_resident.clone();
+                    if dirty {
+                        err_msg.get_or_insert(i18n::t("流式 KV 常驻需为正整数或如 32k，留空为关闭"));
+                    }
+                }
                 if !idle_ok {
                     candidate.idle_unload = live_params.idle_unload.clone();
                     if dirty {
-                        self.set_msg(i18n::t("空闲自动卸载需为非负整数（分钟），留空为常驻"), true);
+                        err_msg.get_or_insert(i18n::t("空闲自动卸载需为非负整数（分钟），留空为常驻"));
                     }
                 }
                 if !rk_ok {
                     candidate.ram_keep_gib = live_params.ram_keep_gib.clone();
                     if dirty {
-                        self.set_msg(i18n::t("内存预留 GiB 需为正数（如 4），留空为自动"), true);
+                        err_msg.get_or_insert(i18n::t("内存预留 GiB 需为正数（如 4），留空为自动"));
                     }
                 }
-                if candidate != live_params {
-                    if !candidate.no_api_key && !script::valid_api_key(&candidate.api_key) {
-                        if dirty {
-                            self.m_edit.api_key = m.params.api_key.clone();
-                            self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                if !api_ok {
+                    candidate.api_key = live_params.api_key.clone();
+                    if dirty {
+                        err_msg.get_or_insert(i18n::t("API Key 不能包含空格、引号或特殊符号"));
+                    }
+                }
+                if let Some(msg) = err_msg {
+                    self.set_msg(msg, true);
+                }
+                if candidate != live_params && !mut_busy && self.autosave_ready(ui.ctx()) {
+                    let synced_params = candidate.clone();
+                    if let Some(idx) =
+                        self.model_store.models.iter().position(|x| x.name == m.name)
+                    {
+                        let prev = self.model_store.models[idx].clone();
+                        let entry = &mut self.model_store.models[idx];
+                        entry.params = candidate;
+                        if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                            entry.sync_active_profile();
                         }
-                    } else if !mut_busy && self.autosave_ready(ui.ctx()) {
-                        let synced_params = candidate.clone();
-                        if let Some(idx) =
-                            self.model_store.models.iter().position(|x| x.name == m.name)
-                        {
-                            let prev = self.model_store.models[idx].clone();
-                            let entry = &mut self.model_store.models[idx];
-                            entry.params = candidate;
-                            if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
-                                entry.sync_active_profile();
+                        if self.save_models() {
+                            if prev.params.ple_gguf != synced_params.ple_gguf {
+                                invalidate_file_exists_cache(&prev.params.ple_gguf);
+                                invalidate_file_exists_cache(&synced_params.ple_gguf);
                             }
-                            if self.save_models() {
-                                if prev.params.ple_gguf != synced_params.ple_gguf {
-                                    invalidate_file_exists_cache(&prev.params.ple_gguf);
-                                    invalidate_file_exists_cache(&synced_params.ple_gguf);
-                                }
-                                if prev.params.ngram != synced_params.ngram {
-                                    invalidate_file_exists_cache(&prev.params.ngram);
-                                    invalidate_file_exists_cache(&synced_params.ngram);
-                                }
-                                if self.strata_auto_sync_json {
-                                    if let Some(ref cfg_path) = matched_cfg {
-                                        let sp = script::model_params_to_strata_params(&synced_params);
-                                        match script::save_strata_params_to_config(cfg_path, &sp) {
-                                            Ok(_) => {
-                                                invalidate_strata_cfg_companions_cache(cfg_path);
-                                                invalidate_matched_strata_cfg_cache();
-                                                if self.strata_cfg_path.as_deref() == Some(cfg_path.as_path()) {
+                            if prev.params.ngram != synced_params.ngram {
+                                invalidate_file_exists_cache(&prev.params.ngram);
+                                invalidate_file_exists_cache(&synced_params.ngram);
+                            }
+                            if self.strata_auto_sync_json {
+                                if let Some(ref cfg_path) = matched_cfg {
+                                    let sp = script::model_params_to_strata_params(&synced_params);
+                                    match script::save_strata_params_to_config(cfg_path, &sp) {
+                                        Ok(ignored) => {
+                                            invalidate_strata_cfg_companions_cache(cfg_path);
+                                            invalidate_matched_strata_cfg_cache();
+                                            if self.strata_cfg_path.as_deref() == Some(cfg_path.as_path()) {
+                                                if self.strata_extra_cfg == self.strata_extra_saved {
                                                     self.strata_extra_cfg =
                                                         script::load_strata_extra_from_config(cfg_path)
                                                             .unwrap_or_default();
                                                     self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                                }
+                                                if self.strata_vision_cfg == self.strata_vision_saved {
                                                     self.strata_vision_cfg =
                                                         script::load_strata_vision_from_config(cfg_path)
                                                             .unwrap_or_default();
                                                     self.strata_vision_saved = self.strata_vision_cfg.clone();
                                                 }
                                             }
-                                            Err(e) => {
+                                            if !ignored.is_empty() && err_msg.is_none() {
                                                 self.set_msg(
-                                                    crate::tf!("同步写入关联 Strata JSON 失败：{}", e),
-                                                    true,
+                                                    crate::tf!(
+                                                        "已同步写入关联 Strata JSON，但该脚本形态不支持：{}",
+                                                        ignored.join("、")
+                                                    ),
+                                                    false,
                                                 );
                                             }
                                         }
+                                        Err(e) => {
+                                            self.set_msg(
+                                                crate::tf!("同步写入关联 Strata JSON 失败：{}", e),
+                                                true,
+                                            );
+                                        }
                                     }
                                 }
-                                if idle_ok && rk_ok {
-                                    self.m_edit = synced_params;
-                                }
-                                self.sync_router();
-                            } else {
-                                self.m_edit = prev.params.clone();
-                                self.model_store.models[idx] = prev;
                             }
+                            if ctx_ok && par_ok && kvr_ok && idle_ok && rk_ok && api_ok {
+                                self.m_edit = synced_params;
+                            }
+                            self.sync_router();
+                        } else {
+                            self.m_edit = prev.params.clone();
+                            self.model_store.models[idx] = prev;
                         }
                     }
                 }

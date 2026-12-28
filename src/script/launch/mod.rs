@@ -145,6 +145,8 @@ pub(super) fn sh_dquote_escape(s: &str) -> String {
 }
 
 /// Windows `.bat` 安全参数加引号：保留 `%PORT%` 等纯变量引用，含空白或 cmd 元字符时用 `"..."` 包裹（不输出 cmd 不认的 `\"`）。
+/// 调用方负责先把用户数据中的字面 `%` 转义为 `%%`（见 `export.rs` 与 `script_run.rs`），
+/// 因为 `cmd.exe` 在双引号内仍会展开 `%VAR%`。
 pub(super) fn bat_quote_arg(arg: &str) -> String {
     if arg.is_empty()
         || arg.chars().any(|c| {
@@ -165,12 +167,15 @@ pub(super) fn bat_quote_arg(arg: &str) -> String {
 }
 
 
-/// Unix 脱离终端启动命令：Linux 用 `setsid` 脱离进程组；macOS 默认无 `setsid`，直接拉起目标程序。
+/// Unix 脱离终端启动命令：Linux 用 `setsid` 脱离进程组；macOS 默认无 `setsid`，用 `process_group(0)` 脱离主进程组。
 #[cfg(not(target_os = "windows"))]
 fn detached_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
     #[cfg(target_os = "macos")]
     {
-        crate::proc::hidden(program)
+        use std::os::unix::process::CommandExt;
+        let mut cmd = crate::proc::hidden(program);
+        cmd.process_group(0);
+        cmd
     }
     #[cfg(not(target_os = "macos"))]
     {

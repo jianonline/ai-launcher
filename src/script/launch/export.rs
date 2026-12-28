@@ -16,7 +16,7 @@ pub fn export_model_to_script(
     export_model_to_script_in(&scripts_dir(), is_windows(), llama_bin_dir, strata_bin, model)
 }
 
-/// 可测试版本：把模型库条目导出到指定 scripts 根目录，支持按平台格式生成 `.bat`（CRLF）或 `.sh`（LF + 0755）。
+/// 可测试版本：把模型库条目导出到指定 scripts 根目录，支持按平台格式生成 `.bat`（CRLF）或 `.sh`（LF + 0700）。
 pub(crate) fn export_model_to_script_in(
     root: &Path,
     is_win: bool,
@@ -168,9 +168,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         };
         if let Some((cfg_path, work_dir, python, server_py)) = matched_strata {
             let cfg_raw = cfg_path.display().to_string();
-            let cfg_clean = cfg_raw
-                .strip_prefix(r"\\?\")
-                .unwrap_or(&cfg_raw)
+            let cfg_clean = crate::script::strip_win_extended_prefix(&cfg_raw)
                 .replace(['\r', '\n'], "");
             let cfg_out = if is_win {
                 crate::script::sanitize_bat_metadata_value(&cfg_clean)
@@ -390,7 +388,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     #[cfg(unix)]
     if !is_win {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700));
     }
     Ok(dst)
 }

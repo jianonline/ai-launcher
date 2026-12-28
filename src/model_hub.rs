@@ -640,6 +640,8 @@ pub(crate) fn fetch_repo_files(
             if let Some(p) = sanitize_proxy_env(proxy) {
                 cmd.env_remove("ALL_PROXY")
                     .env_remove("all_proxy")
+                    .env_remove("NO_PROXY")
+                    .env_remove("no_proxy")
                     .env("HTTPS_PROXY", &p)
                     .env("https_proxy", &p)
                     .env("HTTP_PROXY", &p)
@@ -647,6 +649,8 @@ pub(crate) fn fetch_repo_files(
             } else {
                 cmd.env_remove("ALL_PROXY")
                     .env_remove("all_proxy")
+                    .env_remove("NO_PROXY")
+                    .env_remove("no_proxy")
                     .env_remove("HTTPS_PROXY")
                     .env_remove("https_proxy")
                     .env_remove("HTTP_PROXY")
@@ -946,9 +950,23 @@ fn is_curl_range_retryable(attempt: u8, exit_code: Option<i32>, stderr: &str) ->
     }
     let low = stderr.to_ascii_lowercase();
     exit_code == Some(33)
-        || low.contains("416")
+        || low.contains("returned error: 416")
+        || low.contains("http/1.1 416")
+        || low.contains("http/2 416")
+        || low.contains("http/3 416")
+        || low.contains("status 416")
+        || low.contains("range not satisfiable")
         || low.contains("(33)")
         || low.contains("byte range")
+}
+
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(crate::tf!("拒绝操作符号链接路径：{}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// 使用系统 `curl -C -` 断点续传下载单个文件到 `dest`（临时写入 `.part`，完成后校验大小/魔数/SHA-256 再原子改名）。
@@ -984,6 +1002,9 @@ pub(crate) fn download_file_resumable(
     {
         return Err(crate::i18n::t("仅支持 HTTPS 下载链接").to_string());
     }
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    reject_symlink(dest)?;
+    reject_symlink(&part)?;
     let is_gguf = dest
         .extension()
         .and_then(|e| e.to_str())
@@ -1030,11 +1051,10 @@ pub(crate) fn download_file_resumable(
             }
         }
     }
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| crate::tf!("创建模型下载目录失败：{}", e))?;
     }
-    let part = PathBuf::from(format!("{}.part", dest.display()));
     // 若旧断点文件不小于预期大小：等于 → 上次下载字节已写满但未来得及改名（进程被杀/断电），
     // 校验魔数与 SHA256 通过后清理旧 dest 并补改名（防止 Windows rename 报 AlreadyExists 后落入 curl 416）；
     // 校验失败或大于预期大小 → 清理损坏的 .part 重下。
@@ -1111,6 +1131,10 @@ pub(crate) fn download_file_resumable(
                 "-",
                 "--connect-timeout",
                 "15",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "60",
                 "--retry",
                 "3",
                 "--retry-delay",
@@ -1125,6 +1149,10 @@ pub(crate) fn download_file_resumable(
                 "=https",
                 "--connect-timeout",
                 "15",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "60",
                 "--retry",
                 "3",
                 "--retry-delay",
@@ -1138,6 +1166,8 @@ pub(crate) fn download_file_resumable(
         if let Some(p) = sanitize_proxy_env(proxy) {
             cmd.env_remove("ALL_PROXY")
                 .env_remove("all_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
                 .env("HTTPS_PROXY", &p)
                 .env("https_proxy", &p)
                 .env("HTTP_PROXY", &p)
@@ -1145,6 +1175,8 @@ pub(crate) fn download_file_resumable(
         } else {
             cmd.env_remove("ALL_PROXY")
                 .env_remove("all_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
                 .env_remove("HTTPS_PROXY")
                 .env_remove("https_proxy")
                 .env_remove("HTTP_PROXY")
@@ -1320,6 +1352,8 @@ pub(crate) fn download_file_resumable(
             return Err(e);
         }
     }
+    reject_symlink(&part)?;
+    reject_symlink(dest)?;
     if dest.exists() {
         let _ = std::fs::remove_file(dest);
     }
@@ -1830,5 +1864,20 @@ mod hub_tests {
         assert!(parse_hub_input("owner/repo/extra", false, HubSource::HuggingFace).is_err());
         assert!(!safe_hub_file_name("CON .gguf"));
         assert!(!safe_hub_file_name("NUL  .strata"));
+    }
+
+    #[test]
+    fn test_is_curl_range_retryable_ignores_non_http_416_substrings() {
+        assert!(!is_curl_range_retryable(0, Some(22), "curl: (22) The requested URL returned error: 404 model-416.gguf"));
+        assert!(!is_curl_range_retryable(0, Some(7), "curl: (7) Failed to connect port 4160"));
+        assert!(is_curl_range_retryable(0, Some(22), "curl: (22) The requested URL returned error: 416"));
+        assert!(is_curl_range_retryable(0, Some(22), "HTTP/1.1 416 Requested Range Not Satisfiable"));
+        assert!(is_curl_range_retryable(0, Some(22), "HTTP/2 416"));
+        assert!(is_curl_range_retryable(0, Some(22), "HTTP/3 416"));
+        assert!(is_curl_range_retryable(0, Some(22), "upstream status 416"));
+        assert!(is_curl_range_retryable(0, Some(22), "Range Not Satisfiable"));
+        assert!(is_curl_range_retryable(0, Some(33), ""));
+        assert!(is_curl_range_retryable(0, None, "curl: (33) HTTP server doesn't seem to support byte ranges"));
+        assert!(!is_curl_range_retryable(1, Some(33), "HTTP/1.1 416 Range Not Satisfiable"));
     }
 }

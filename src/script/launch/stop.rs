@@ -190,6 +190,7 @@ pub(crate) fn model_file_stem(path: &str) -> Option<String> {
 /// 特别是 Strata 直启记录的是 cmd.exe PID，cmd 退出后子服务仍监听端口，必须按端口再清一次；
 /// 杀前强制校验进程归属，绝不误杀恰好占用该端口的外部无关服务）。
 pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
+    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     flush_usage();
     let mkey = format!("m:{}", model.name);
     let raw_port = port_override_for(&mkey).unwrap_or_else(|| model.port.clone());
@@ -206,13 +207,16 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     clear_launch_mark(&mkey);
     clear_port_override(&mkey);
     let mut foreign_on_port = false;
+    let mut kill_err: Option<String> = None;
     if let Some((pid, pname)) = port_proc(&port) {
         if pid != std::process::id() {
             let snap = crate::system::all_processes();
             let cmdline = find_cmdline_for_pid(&snap, pid);
             if is_killable_engine_proc(&pname, &cmdline, model_stem.as_deref()) {
-                kill_pid_tree(pid);
-                killed = true;
+                match kill_pid_tree(pid) {
+                    Ok(()) => killed = true,
+                    Err(e) => kill_err = Some(e),
+                }
             } else {
                 foreign_on_port = true;
             }
@@ -223,23 +227,67 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
             if let Ok(port_num) = port.trim().parse::<u16>() {
                 if port_num > 0 {
                     let p_str = port_num.to_string();
-                    let pat = if resolve_engine(model) == "strata" {
-                        format!("(strata|serve/server\\.py|serve\\.server|([[:space:]/\"']|^)server\\.py|llama-server).*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
+                    let is_strata = resolve_engine(model) == "strata";
+                    if let Some(stem) = model_stem.as_deref() {
+                        let snap = crate::system::all_processes();
+                        let self_pid = std::process::id();
+                        for line in snap.lines() {
+                            let mut parts = line.splitn(3, '|');
+                            let (Some(pid_s), Some(pname), Some(cmdline)) =
+                                (parts.next(), parts.next(), parts.next())
+                            else {
+                                continue;
+                            };
+                            let Ok(pid) = pid_s.trim().parse::<u32>() else {
+                                continue;
+                            };
+                            if pid == 0 || pid == self_pid {
+                                continue;
+                            }
+                            if cmd_port(cmdline).as_deref() != Some(p_str.as_str()) {
+                                continue;
+                            }
+                            if !is_strata {
+                                let p_lc = pname.to_ascii_lowercase();
+                                let c_lc = cmdline.to_ascii_lowercase();
+                                if !p_lc.starts_with("llama-server")
+                                    && !p_lc.starts_with("llama_server")
+                                    && !c_lc.contains("llama-server")
+                                    && !c_lc.contains("llama_server")
+                                {
+                                    continue;
+                                }
+                            }
+                            if is_killable_engine_proc(pname, cmdline, Some(stem)) {
+                                match kill_pid_tree(pid) {
+                                    Ok(()) => killed = true,
+                                    Err(e) => kill_err = Some(e),
+                                }
+                            }
+                        }
                     } else {
-                        format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
-                    };
-                    let mut pk = crate::proc::hidden("pkill");
-                    pk.args(["-f", &pat]);
-                    let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+                        let pat = if is_strata {
+                            format!("(strata|serve/server\\.py|serve\\.server|([[:space:]/\"']|^)server\\.py|llama-server).*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
+                        } else {
+                            format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
+                        };
+                        let mut pk = crate::proc::hidden("pkill");
+                        pk.args(["-f", &pat]);
+                        let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+                    }
                 }
             }
         }
     }
-    if killed || !foreign_on_port {
+    if killed || (!foreign_on_port && kill_err.is_none()) {
         metrics::set_port_api_key(&port, "");
     }
     invalidate_port_cache();
-    crate::tf!("已停止 {}", model.name)
+    if let Some(e) = kill_err {
+        crate::tf!("停止 {} 失败：{}", model.name, e)
+    } else {
+        crate::tf!("已停止 {}", model.name)
+    }
 }
 
 /// 直接启动模型的日志路径（统一落盘到应用数据目录，避免污染 macOS / Linux 用户主目录）。
@@ -287,6 +335,12 @@ pub fn clear_model_log(model: &crate::model_store::LlamaModel) -> bool {
 
 /// 停止脚本（按平台）。
 pub fn stop_script(s: &ModelScript) -> String {
+    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
+    stop_script_unlocked(s)
+}
+
+/// 停止脚本内部实现（调用方须已持有 `launch_serial_lock()`）。
+pub(super) fn stop_script_unlocked(s: &ModelScript) -> String {
     flush_usage();
     let skey = script_key(s);
     clear_launch_mark(&skey);
@@ -314,10 +368,10 @@ $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
 if ($p) { \
   $portPids = (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess; \
   if ($portPids) { \
-    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)') -or ($_.Name -match '^(cmd|conhost|powershell|pwsh|bash|sh|pythonw?|python3)(\\.exe)?$' -and $_.CommandLine -and $_.CommandLine -match '([/\\\\\"](llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|serve_saya\\.py|server\\.py|main\\.py)(\\.exe)?([\\s\"]|$)|serve\\.server|[\\s\"].*\\.(gguf|strata)([\\s\"]|$)|(^|\\s)--wrap(\\s|$))')) }).ProcessId \
+    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)') -or ($_.Name -match '^(cmd|conhost|powershell|pwsh|bash|sh|python(w|\\d+(\\.\\d+)*)?)(\\.exe)?$' -and $_.CommandLine -and $_.CommandLine -match '((^|[\\s/\\\\\"])(llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|serve_saya\\.py|server\\.py|main\\.py)(\\.exe)?([\\s\"]|$)|serve\\.server|[\\s\"].*\\.(gguf|strata)([\\s\"]|$)|(^|\\s)--wrap(\\s|$))')) }).ProcessId \
   } \
 }; \
-if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(cmd|conhost|powershell|pwsh|bash|sh|pythonw?|python3|llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)')) -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
+if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(cmd|conhost|powershell|pwsh|bash|sh|python(w|\\d+(\\.\\d+)*)?|llama-server|llama_server|strata([._-][a-z0-9_.-]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)')) -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
 if ($p -and $env:AI_STOP_KIND -eq 'sd') { $pr = '(^|\\s)--port(\\s+|=)[\"\\x27]?' + [regex]::Escape($p) + '[\"\\x27]?(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '(^|[\\s/\"\\\\])main\\.py([\\s\"]|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
 $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
             let mut cmd = crate::proc::hidden(sys_tool("powershell"));
@@ -366,14 +420,17 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
         // 所以先按「实际监听的端口」把进程收掉；同时强校验为合法非零 u16，避免异常 @port 注入 pkill 正则。
         let port = valid_stop_port(&port_override_for(&skey).unwrap_or_else(|| s.port.clone()));
         let mut foreign_on_port = false;
+        let mut kill_err: Option<String> = None;
         if !port.is_empty() {
             if let Some((p, pname)) = port_proc(&port) {
                 if p != std::process::id() {
                     let snap = crate::system::all_processes();
                     let cmdline = find_cmdline_for_pid(&snap, p);
                     if is_killable_engine_proc(&pname, &cmdline, None) {
-                        kill_pid_tree(p);
-                        killed = true;
+                        match kill_pid_tree(p) {
+                            Ok(()) => killed = true,
+                            Err(e) => kill_err = Some(e),
+                        }
                     } else {
                         foreign_on_port = true;
                     }
@@ -438,11 +495,15 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
         }
         clear_port_override(&skey);
         clear_launch_pid(&skey);
-        if killed || !foreign_on_port {
+        if killed || (!foreign_on_port && kill_err.is_none()) {
             metrics::set_port_api_key(&port, "");
         }
         invalidate_port_cache();
-        crate::tf!("已停止 {} 号", script_display_no(s))
+        if let Some(e) = kill_err {
+            crate::tf!("停止 {} 号失败：{}", script_display_no(s), e)
+        } else {
+            crate::tf!("已停止 {} 号", script_display_no(s))
+        }
     }
 }
 

@@ -266,9 +266,15 @@ impl App {
                 .on_hover_text(i18n::t("随机生成一个新的路由 API Key"))
                 .clicked()
                 {
-                    let key = config::generate_router_api_key();
-                    self.router_api_key_buf = key;
-                    save_rk = true;
+                    match config::generate_router_api_key() {
+                        Ok(key) => {
+                            self.router_api_key_buf = key;
+                            save_rk = true;
+                        }
+                        Err(e) => {
+                            self.set_msg(crate::tf!("生成路由 API Key 失败：{}", e), true);
+                        }
+                    }
                 }
                 if !self.config.router_api_key.trim().is_empty()
                     && theme::small_icon_button(

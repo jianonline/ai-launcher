@@ -327,15 +327,16 @@ pub fn usage_tick_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
     usage_tick_strata_for_model(port, s, "")
 }
 
-/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（按 preset 自动携带 Bearer API Key）并累加进持久总量与对应模型记录。
+/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（按全局/端口/模型/preset 优先级自动携带 Bearer API Key）并累加进持久总量与对应模型记录。
 pub fn usage_tick_strata_preset_for_model(
     port: &str,
     cache_id: &str,
     preset: &str,
+    model_api_key: &str,
     no_api_key: bool,
     model_name: &str,
 ) -> Option<TokenUsage> {
-    let u = fetch_usage_strata_preset(port, cache_id, preset, no_api_key)?;
+    let u = fetch_usage_strata_preset(port, cache_id, preset, model_api_key, no_api_key)?;
     accumulate_usage_for_model(port, model_name, "strata", u)
 }
 
@@ -347,7 +348,7 @@ pub fn usage_tick_strata_preset(
     preset: &str,
     no_api_key: bool,
 ) -> Option<TokenUsage> {
-    usage_tick_strata_preset_for_model(port, cache_id, preset, no_api_key, "")
+    usage_tick_strata_preset_for_model(port, cache_id, preset, "", no_api_key, "")
 }
 
 /// 读取当前全局累计用量与所有有用量记录的模型列表（按最近更新时间降序、总 token 降序）。
@@ -597,6 +598,8 @@ fn strata_config_api_key(s: &ModelScript) -> Option<String> {
 }
 
 type StrataKeyCacheMap = std::collections::HashMap<String, (Option<String>, std::time::Instant)>;
+type StrataPresetKeyCacheMap =
+    std::collections::HashMap<(String, String), (Option<String>, std::time::Instant)>;
 
 fn strata_script_key_cache() -> &'static std::sync::Mutex<StrataKeyCacheMap> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<StrataKeyCacheMap>> =
@@ -604,8 +607,8 @@ fn strata_script_key_cache() -> &'static std::sync::Mutex<StrataKeyCacheMap> {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn strata_preset_key_cache() -> &'static std::sync::Mutex<StrataKeyCacheMap> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<StrataKeyCacheMap>> =
+fn strata_preset_key_cache() -> &'static std::sync::Mutex<StrataPresetKeyCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<StrataPresetKeyCacheMap>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -662,7 +665,7 @@ fn strata_fast_api_key(s: &ModelScript, port: &str) -> Option<String> {
     }
     if let Some(fixed) = super::read_meta(&s.path, "@api_key") {
         let t = fixed.trim();
-        if !t.is_empty() {
+        if !t.is_empty() && super::valid_api_key(t) {
             return Some(t.to_string());
         }
     }
@@ -674,7 +677,9 @@ fn strata_fast_api_key(s: &ModelScript, port: &str) -> Option<String> {
         return None;
     }
     if let Some(cfg_key) = strata_config_api_key(s) {
-        return Some(cfg_key);
+        if super::valid_api_key(&cfg_key) {
+            return Some(cfg_key);
+        }
     }
     if let Some(pk) = port_api_key(port) {
         return Some(pk);
@@ -689,8 +694,14 @@ fn strata_fast_api_key(s: &ModelScript, port: &str) -> Option<String> {
     None
 }
 
-/// 零子进程快速读取模型库直启 Strata 已知 API Key（全局 Key → `--no-api-key` 短路 → 端口登记 → 正缓存）。
-fn strata_fast_api_key_preset(cache_id: &str, port: &str, no_api_key: bool) -> Option<String> {
+/// 零子进程快速读取模型库直启 Strata 已知 API Key（全局 Key → `--no-api-key` 短路 → 端口登记 → 模型 api_key → 正缓存）。
+fn strata_fast_api_key_preset_with_key(
+    cache_id: &str,
+    preset: &str,
+    port: &str,
+    model_api_key: &str,
+    no_api_key: bool,
+) -> Option<String> {
     let gk = super::global_strata_api_key();
     let gk_trim = gk.trim();
     if !gk_trim.is_empty() && super::valid_api_key(gk_trim) {
@@ -702,13 +713,27 @@ fn strata_fast_api_key_preset(cache_id: &str, port: &str, no_api_key: bool) -> O
     if let Some(pk) = port_api_key(port) {
         return Some(pk);
     }
+    let mk = model_api_key.trim();
+    if !mk.is_empty() && super::valid_api_key(mk) {
+        return Some(mk.to_string());
+    }
     let g = strata_preset_key_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some((Some(k), _)) = g.get(cache_id) {
+    if let Some((Some(k), _)) = g.get(&(cache_id.to_string(), preset.to_string())) {
         return Some(k.clone());
     }
     None
+}
+
+#[cfg(test)]
+fn strata_fast_api_key_preset(
+    cache_id: &str,
+    preset: &str,
+    port: &str,
+    no_api_key: bool,
+) -> Option<String> {
+    strata_fast_api_key_preset_with_key(cache_id, preset, port, "", no_api_key)
 }
 
 /// 缓存每个 Strata 脚本对应的 API Key（含负缓存 30s），避免无 preset 或免鉴权服务反复 spawn `strata.cmd`。
@@ -722,7 +747,7 @@ fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String>
     // 其次：脚本头里手写的固定 @api_key（读文件微秒级）
     if let Some(fixed) = super::read_meta(&s.path, "@api_key") {
         let t = fixed.trim();
-        if !t.is_empty() {
+        if !t.is_empty() && super::valid_api_key(t) {
             return Some(t.to_string());
         }
     }
@@ -735,7 +760,9 @@ fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String>
         return None;
     }
     if let Some(cfg_key) = strata_config_api_key(s) {
-        return Some(cfg_key);
+        if super::valid_api_key(&cfg_key) {
+            return Some(cfg_key);
+        }
     }
     let map = strata_script_key_cache();
     let key_id = super::script_key(s);
@@ -758,6 +785,7 @@ fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String>
 }
 
 /// 缓存按 preset 名读取的 Strata API Key（含负缓存 30s，供模型库直启 Strata 使用）。
+/// 缓存键必须同时包含 `cache_id` 与 `preset`，避免同一模型切换 preset 时复用旧 Key 或被负缓存屏蔽。
 fn strata_api_key_by_preset_cached(cache_id: &str, preset: &str, force_refresh: bool) -> Option<String> {
     let gk = super::global_strata_api_key();
     let gk_trim = gk.trim();
@@ -765,10 +793,11 @@ fn strata_api_key_by_preset_cached(cache_id: &str, preset: &str, force_refresh: 
         return Some(gk_trim.to_string());
     }
     let map = strata_preset_key_cache();
+    let key = (cache_id.to_string(), preset.to_string());
     let ttl = std::time::Duration::from_secs(30);
     {
         let g = map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached, at)) = g.get(cache_id) {
+        if let Some((cached, at)) = g.get(&key) {
             match cached {
                 Some(k) if !force_refresh => return Some(k.clone()),
                 None if at.elapsed() < ttl => return None,
@@ -779,7 +808,7 @@ fn strata_api_key_by_preset_cached(cache_id: &str, preset: &str, force_refresh: 
     let fresh = strata_api_key_for_preset(preset);
     map.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(cache_id.to_string(), (fresh.clone(), std::time::Instant::now()));
+        .insert(key, (fresh.clone(), std::time::Instant::now()));
     fresh
 }
 
@@ -815,6 +844,7 @@ pub fn fetch_usage_strata_preset(
     port: &str,
     cache_id: &str,
     preset: &str,
+    model_api_key: &str,
     no_api_key: bool,
 ) -> Option<TokenUsage> {
     let fetch_with = |tok: Option<&str>| -> Result<Option<TokenUsage>, u16> {
@@ -827,7 +857,7 @@ pub fn fetch_usage_strata_preset(
             Err(code) => Err(code),
         }
     };
-    let key = strata_fast_api_key_preset(cache_id, port, no_api_key);
+    let key = strata_fast_api_key_preset_with_key(cache_id, preset, port, model_api_key, no_api_key);
     match fetch_with(key.as_deref()) {
         Ok(u) => u,
         Err(401 | 403) if !no_api_key => {
@@ -991,9 +1021,9 @@ pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> R
         .map(|v| format!("{:.1} t/s", v))
         .unwrap_or_default();
     let draft_accept = if raw.draft_tokens > 0.0 {
-        let pct = raw.accepted_tokens / raw.draft_tokens * 100.0;
-        if pct.is_finite() && pct >= 0.0 {
-            format!("{:.1}%", pct)
+        let ratio = raw.accepted_tokens / raw.draft_tokens;
+        if ratio.is_finite() && ratio >= 0.0 {
+            format!("{:.1}%", ratio.clamp(0.0, 1.0) * 100.0)
         } else {
             String::new()
         }
@@ -1012,7 +1042,9 @@ pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> R
         predicted_tokens_total: (raw.predicted_tokens > 0.0)
             .then_some(raw.predicted_tokens.round() as u64),
         draft_offered: (raw.draft_tokens > 0.0).then_some(raw.draft_tokens.round() as u64),
-        draft_accepted: (raw.draft_tokens > 0.0).then_some(raw.accepted_tokens.round() as u64),
+        draft_accepted: (raw.draft_tokens > 0.0).then_some(
+            (raw.accepted_tokens.round() as u64).min(raw.draft_tokens.round() as u64),
+        ),
         requests_processing: raw.requests_processing,
         requests_deferred: raw.requests_deferred,
         kv_cache_usage_ratio: raw.kv_cache_usage_ratio,
@@ -1288,7 +1320,7 @@ pub(super) fn read_http_status_and_headers_capped<R: std::io::BufRead>(
 fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<String, u16> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let addr = format!("127.0.0.1:{}", port);
     let sock: SocketAddr = addr.parse().map_err(|_| 0u16)?;
@@ -1317,24 +1349,30 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
 
     // 对端不一定按 Connection: close 收尾，读超时后 read_to_end 会返回 Err；
     // 如果响应头带 Content-Length 或 Transfer-Encoding: chunked，读完后立刻返回，避免傻等 800ms 读超时。
+    // 仅在响应体确认完整时才返回 Ok(body)，超时/读错/截断一律返回 Err(0)，防止 Prometheus 计数器变小引发误重启或重复累计。
     const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(3);
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let mut parsed_hdr: Option<(usize, usize, u16, bool, Option<usize>)> = None;
     loop {
+        let Some(remaining_time) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(0);
+        };
+        if remaining_time.is_zero() {
+            return Err(0);
+        }
+        let _ = stream.set_read_timeout(Some(remaining_time.min(Duration::from_millis(800))));
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 let remain = MAX_RESP_BYTES.saturating_sub(buf.len());
-                if remain == 0 {
-                    break;
+                if remain == 0 || n > remain {
+                    return Err(0);
                 }
-                buf.extend_from_slice(&tmp[..n.min(remain)]);
+                buf.extend_from_slice(&tmp[..n]);
                 if parsed_hdr.is_none() {
                     parsed_hdr = find_final_http_header_block(&buf);
-                }
-                if buf.len() >= MAX_RESP_BYTES {
-                    break;
                 }
                 if let Some((_, hend, _, is_chunked, expected_total)) = parsed_hdr {
                     if expected_total.is_some_and(|total| buf.len() >= total) {
@@ -1344,9 +1382,12 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
                         break;
                     }
                 }
+                if buf.len() >= MAX_RESP_BYTES {
+                    return Err(0);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return Err(0),
         }
     }
     let Some((_, hend, status, is_chunked, expected_total)) =
@@ -1356,6 +1397,13 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
     };
     if status != 200 {
         return Err(status);
+    }
+    if let Some(total) = expected_total {
+        if buf.len() < total {
+            return Err(0);
+        }
+    } else if is_chunked && !chunked_body_complete(&buf[hend..]) {
+        return Err(0);
     }
     let body_end = expected_total.map_or(buf.len(), |t| t.min(buf.len()).max(hend));
     let raw_body = &buf[hend..body_end];
@@ -1740,7 +1788,7 @@ pub(crate) fn parse_sse_bench_line(line: &str) -> (bool, Option<f64>, Option<f64
     let comp = v
         .pointer("/usage/completion_tokens")
         .and_then(|x| x.as_u64())
-        .map(|n| n as u32);
+        .map(|n| n.min(u32::MAX as u64) as u32);
     (has_delta, pp, tg, comp)
 }
 
@@ -1832,7 +1880,7 @@ pub fn quick_chat_bench_stream(
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => return Err(crate::tf!("读取响应失败：{}", e)),
         }
         let line = String::from_utf8_lossy(&raw_line);
         let (has_delta, pp, tg, comp) = parse_sse_bench_line(&line);
@@ -2056,22 +2104,60 @@ impl ThinkTagSplitter {
 /// - `engine == "strata"` 支持 `"low" | "high" | "xhigh"`（`minimal -> low`，`medium -> high`，`max -> xhigh`）；
 /// - `llama.cpp` 支持 `"minimal" | "low" | "medium" | "high" | "xhigh" | "max"`。
 pub fn normalize_thinking_effort_for_engine(engine: &str, effort: &str) -> &'static str {
+    normalize_thinking_effort_for_engine_with_shape(engine, effort, "")
+}
+
+/// 按目标引擎与 Strata shape 家族归一化对话页选择的思考强度：
+/// - `glimmer` 保留 `"medium"`；`dsv41` 保留 `"none" | "medium" | "max"`；
+/// - `nemochonk` 不支持关闭思考（`off`/`none` 返回 `""`），保留 `"low" | "high" | "max"`；
+/// - Strata 默认/未知 shape 归一化为 `"off" | "low" | "high" | "xhigh"`；
+/// - `llama.cpp` 保留 `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`。
+pub fn normalize_thinking_effort_for_engine_with_shape(
+    engine: &str,
+    effort: &str,
+    shape: &str,
+) -> &'static str {
     let e = effort.trim().to_ascii_lowercase();
     if e.is_empty() {
         return "";
     }
-    if matches!(e.as_str(), "off" | "none" | "false" | "0") {
-        return "off";
-    }
     if engine.trim().eq_ignore_ascii_case("strata") {
-        match e.as_str() {
-            "minimal" | "low" => "low",
-            "medium" | "high" => "high",
-            "xhigh" | "max" => "xhigh",
-            _ => "",
+        let s = shape.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "glimmer" => match e.as_str() {
+                "off" | "none" | "false" | "0" => "off",
+                "minimal" | "low" => "low",
+                "medium" => "medium",
+                "high" => "high",
+                "xhigh" | "max" => "xhigh",
+                _ => "",
+            },
+            "dsv41" => match e.as_str() {
+                "off" | "none" | "false" | "0" => "none",
+                "minimal" | "low" => "low",
+                "medium" => "medium",
+                "high" => "high",
+                "xhigh" | "max" => "max",
+                _ => "",
+            },
+            "nemochonk" => match e.as_str() {
+                "off" | "none" | "false" | "0" => "",
+                "minimal" | "low" => "low",
+                "medium" | "high" => "high",
+                "xhigh" | "max" => "max",
+                _ => "",
+            },
+            _ => match e.as_str() {
+                "off" | "none" | "false" | "0" => "off",
+                "minimal" | "low" => "low",
+                "medium" | "high" => "high",
+                "xhigh" | "max" => "xhigh",
+                _ => "",
+            },
         }
     } else {
         match e.as_str() {
+            "off" | "none" | "false" | "0" => "off",
             "minimal" => "minimal",
             "low" => "low",
             "medium" => "medium",
@@ -2561,33 +2647,54 @@ fn decode_chunked_body_bytes(bytes: &[u8]) -> String {
     let mut pos = 0usize;
     let mut saw_chunk = false;
     while pos < bytes.len() {
-        let Some(rel_eol) = bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
+        let rest = &bytes[pos..];
+        let Some((rel_eol, eol_len)) = rest.iter().position(|&b| b == b'\n').map(|lf| {
+            if lf > 0 && rest[lf - 1] == b'\r' {
+                (lf - 1, 2usize)
+            } else {
+                (lf, 1usize)
+            }
+        }) else {
             if !saw_chunk {
                 return String::from_utf8_lossy(bytes).into_owned();
             }
             break;
         };
-        let size_line = std::str::from_utf8(&bytes[pos..pos + rel_eol]).unwrap_or("").trim();
+        let size_line = std::str::from_utf8(&bytes[pos..pos + rel_eol])
+            .unwrap_or("")
+            .trim();
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         if hex_part.is_empty()
             || hex_part.len() > 16
             || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return String::from_utf8_lossy(bytes).into_owned();
+            if !saw_chunk {
+                return String::from_utf8_lossy(bytes).into_owned();
+            }
+            break;
         }
         let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
-            return String::from_utf8_lossy(bytes).into_owned();
+            if !saw_chunk {
+                return String::from_utf8_lossy(bytes).into_owned();
+            }
+            break;
         };
         saw_chunk = true;
-        pos += rel_eol + 2;
+        let Some(data_start) = pos.checked_add(rel_eol).and_then(|p| p.checked_add(eol_len))
+        else {
+            break;
+        };
+        pos = data_start;
         if chunk_len == 0 {
             break;
         }
         let end = pos.saturating_add(chunk_len).min(bytes.len());
         out.extend_from_slice(&bytes[pos..end]);
         pos = end;
-        if bytes.get(pos..pos + 2) == Some(b"\r\n") {
+        if pos.checked_add(2).and_then(|e| bytes.get(pos..e)) == Some(b"\r\n") {
             pos += 2;
+        } else if bytes.get(pos) == Some(&b'\n') {
+            pos += 1;
         }
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -3097,7 +3204,8 @@ fn strata_cmd_from_env() -> Option<std::path::PathBuf> {
 }
 
 /// 构造跨平台的 Strata CLI 调用命令：Windows `.cmd`/`.bat` 走 `win_cmd_batch` 防 `cmd /c` 剥引号，其余直接执行。
-fn strata_cli_command(cmd: &std::path::Path, args: &[&str]) -> std::process::Command {
+/// 含 cmd 元字符时返回 `None`，避免 `%VAR%` / `!VAR!` 展开或命令注入。
+fn strata_cli_command(cmd: &std::path::Path, args: &[&str]) -> Option<std::process::Command> {
     #[cfg(target_os = "windows")]
     {
         let is_batch = cmd
@@ -3106,12 +3214,18 @@ fn strata_cli_command(cmd: &std::path::Path, args: &[&str]) -> std::process::Com
             .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
             .unwrap_or(false);
         if is_batch {
-            return crate::proc::win_cmd_batch(&cmd.to_string_lossy(), args);
+            let cmd_str = cmd.to_string_lossy();
+            if crate::proc::has_win_cmd_meta(&cmd_str)
+                || args.iter().any(|a| crate::proc::has_win_cmd_meta(a))
+            {
+                return None;
+            }
+            return Some(crate::proc::win_cmd_batch(&cmd_str, args));
         }
     }
     let mut c = crate::proc::hidden(cmd);
     c.args(args);
-    c
+    Some(c)
 }
 
 pub(super) fn extract_strata_preset_from_text(text: &str) -> Option<String> {
@@ -3161,7 +3275,7 @@ pub fn strata_api_key_for_preset(preset: &str) -> Option<String> {
         return None;
     }
     let cmd = strata_cmd_from_env()?;
-    let c = strata_cli_command(&cmd, &["launch", "--show-key", "--preset", preset]);
+    let c = strata_cli_command(&cmd, &["launch", "--show-key", "--preset", preset])?;
     let (ok, stdout) = crate::system::run_cmd_timeout(
         c,
         std::time::Duration::from_secs(10),
@@ -3623,15 +3737,16 @@ pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
     }
 }
 
-/// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取模型库直启 Strata 实时快照（支持无 key 服务、只读遥测 key 与 401/403 preset key 重试）。
+/// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取模型库直启 Strata 实时快照（支持全局 Key > `--no-api-key` > 端口 Key > 模型 `api_key` > 环境变量/preset key）。
 pub fn strata_snapshot_by_preset(
     port: &str,
     cache_id: &str,
     preset: &str,
+    model_api_key: &str,
     no_api_key: bool,
 ) -> Option<StrataSnapshot> {
-    let key0 =
-        strata_fast_api_key_preset(cache_id, port, no_api_key).or_else(strata_telemetry_env_key);
+    let key0 = strata_fast_api_key_preset_with_key(cache_id, preset, port, model_api_key, no_api_key)
+        .or_else(|| if no_api_key { None } else { strata_telemetry_env_key() });
     match strata_telemetry_with_fallback(port, key0.as_deref()) {
         Ok(snap) => snap,
         Err(401 | 403) => {
@@ -3673,18 +3788,28 @@ pub fn resolve_strata_telemetry_key_for_script(
         .or_else(|| strata_api_key_cached(s, false))
 }
 
-/// 后台线程解析 Strata 遥测 SSE 鉴权 Key（模型库直启版：快路径 → STRATA_TELEMETRY_KEY → preset key；`force_refresh` 为真时强制刷新 preset 缓存）。
+/// 后台线程解析 Strata 遥测 SSE 鉴权 Key（模型库直启版：全局 Key > `--no-api-key` > 端口 Key > 模型 `api_key` > STRATA_TELEMETRY_KEY / preset key）。
 pub fn resolve_strata_telemetry_key_for_preset(
     port: &str,
     cache_id: &str,
     preset: &str,
+    model_api_key: &str,
+    no_api_key: bool,
     force_refresh: bool,
 ) -> Option<String> {
+    let gk = super::global_strata_api_key();
+    let gk_trim = gk.trim();
+    if !gk_trim.is_empty() && super::valid_api_key(gk_trim) {
+        return Some(gk_trim.to_string());
+    }
+    if no_api_key {
+        return None;
+    }
     if force_refresh {
         return strata_api_key_by_preset_cached(cache_id, preset, true)
             .or_else(strata_telemetry_env_key);
     }
-    strata_fast_api_key_preset(cache_id, port, false)
+    strata_fast_api_key_preset_with_key(cache_id, preset, port, model_api_key, false)
         .or_else(strata_telemetry_env_key)
         .or_else(|| strata_api_key_by_preset_cached(cache_id, preset, false))
 }
@@ -4016,7 +4141,7 @@ fn extract_wrap_draft_accept(line: &str) -> Option<String> {
         if let Some((a, b)) = frac.split_once('/') {
             if let (Ok(acc), Ok(gen)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
                 if acc.is_finite() && gen.is_finite() && acc >= 0.0 && gen > 0.0 {
-                    let pct = acc / gen * 100.0;
+                    let pct = (acc / gen).clamp(0.0, 1.0) * 100.0;
                     if pct.is_finite() {
                         return Some(format!("{:.1}%", pct));
                     }
@@ -4037,7 +4162,7 @@ fn extract_wrap_draft_accept(line: &str) -> Option<String> {
         let num: String = num.chars().rev().collect();
         if let Ok(v) = num.parse::<f64>() {
             if v.is_finite() && v >= 0.0 {
-                return Some(format!("{:.1}%", v));
+                return Some(format!("{:.1}%", v.clamp(0.0, 100.0)));
             }
         }
     }
@@ -4059,7 +4184,7 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
                 let num = rest[eq + 1..].split_whitespace().next().unwrap_or("");
                 if let Ok(v) = num.parse::<f64>() {
                     if v.is_finite() && v >= 0.0 {
-                        draft_accept = format!("{:.1}%", v * 100.0);
+                        draft_accept = format!("{:.1}%", v.clamp(0.0, 1.0) * 100.0);
                     }
                 }
             }
@@ -4328,16 +4453,47 @@ mod sse_bench_tests {
     fn test_strata_fast_api_key_preset_respects_no_api_key() {
         let port = "59876";
         let cache_id = "m:test_no_api_key_shortcircuit";
+        let preset = "test-preset";
         super::set_port_api_key(port, "sk-port-secret");
         assert_eq!(
-            super::strata_fast_api_key_preset(cache_id, port, false),
+            super::strata_fast_api_key_preset(cache_id, preset, port, false),
             Some("sk-port-secret".to_string())
         );
         assert_eq!(
-            super::strata_fast_api_key_preset(cache_id, port, true),
+            super::strata_fast_api_key_preset(cache_id, preset, port, true),
             None
         );
         super::clear_port_api_key(port);
+    }
+
+    #[test]
+    fn test_strata_preset_key_cache_is_keyed_by_preset() {
+        let cache_id = "m:test_preset_cache_key_isolation";
+        let port = "59877";
+        super::clear_port_api_key(port);
+        let map = super::strata_preset_key_cache();
+        let now = std::time::Instant::now();
+        {
+            let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(
+                (cache_id.to_string(), "preset-a".to_string()),
+                (Some("sk-key-a".to_string()), now),
+            );
+            g.insert((cache_id.to_string(), "preset-b".to_string()), (None, now));
+        }
+        assert_eq!(
+            super::strata_fast_api_key_preset(cache_id, "preset-a", port, false),
+            Some("sk-key-a".to_string())
+        );
+        assert_eq!(
+            super::strata_fast_api_key_preset(cache_id, "preset-b", port, false),
+            None
+        );
+        {
+            let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+            g.remove(&(cache_id.to_string(), "preset-a".to_string()));
+            g.remove(&(cache_id.to_string(), "preset-b".to_string()));
+        }
     }
 
     #[test]
@@ -4661,6 +4817,18 @@ strata:drafts_accepted_total 75\n";
         assert_eq!(u.prompt, 321);
 
         assert_eq!(super::decode_chunked_body_bytes(b"{\"ok\":true}"), "{\"ok\":true}");
+        assert_eq!(
+            super::decode_chunked_body_bytes(b"5\r\nhello\n0\r\n\r\n"),
+            "hello"
+        );
+        assert_eq!(
+            super::decode_chunked_body_bytes(b"5\r\nhello\r\nXYZ\r\n"),
+            "hello"
+        );
+        assert_eq!(
+            super::decode_chunked_body_bytes(b"5\r\nhel"),
+            "hel"
+        );
 
         let p = std::env::temp_dir().join(format!("ai-launcher-utf8-tail-{}.log", std::process::id()));
         let mut raw = vec![b'x'; 70 * 1024];

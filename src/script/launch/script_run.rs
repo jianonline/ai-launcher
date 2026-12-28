@@ -249,6 +249,20 @@ pub(in crate::script) fn lan_copy_filename(s: &ModelScript) -> String {
     format!("{}__{}", kind_dir(s.kind), base)
 }
 
+fn is_sh_script(s: &ModelScript) -> bool {
+    s.path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sh"))
+}
+
+fn is_bat_script(s: &ModelScript) -> bool {
+    s.path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
 pub(in crate::script) fn make_port_override_script_in(
     dir: &std::path::Path,
     s: &ModelScript,
@@ -309,10 +323,10 @@ pub(in crate::script) fn make_port_override_script_in(
             out
         }
     };
-    #[cfg(target_os = "windows")]
-    {
+    let is_sh = is_sh_script(s);
+    if cfg!(target_os = "windows") && !is_sh {
         // Windows 的 cmd 对纯 LF 换行的 .bat 会按块乱读（set "PORT=..." 被拆成碎片），
-        // 一律转成 CRLF 再写。
+        // 一律转成 CRLF 再写；.sh 副本保留 LF。
         let mut crlf = String::with_capacity(rewritten.len() + rewritten.len() / 8);
         for line in rewritten.lines() {
             crlf.push_str(line);
@@ -320,17 +334,15 @@ pub(in crate::script) fn make_port_override_script_in(
         }
         let bytes = encode_out(&crlf);
         crate::config::atomic_write(&work, &bytes)?;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        // 反过来：Linux/macOS 的 bash 见到 CRLF 会报 bad interpreter，统一规范为 LF 再写。
+    } else {
+        // Linux/macOS 的 bash 以及 Windows Git Bash 见到 CRLF 会报异常，统一规范为 LF 再写。
         let lf = rewritten.replace("\r\n", "\n");
         let bytes = encode_out(&lf);
         crate::config::atomic_write(&work, &bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700));
         }
     }
 
@@ -407,13 +419,9 @@ pub fn start_script_keeping(
         return Err(crate::tf!("端口 \"{}\" 无效，请填写 1~65535 之间的数字", raw_want_port));
     }
     let want_port = want_port_norm.as_str();
+    let is_sh = is_sh_script(s) || (!cfg!(target_os = "windows") && !is_bat_script(s));
     #[cfg(target_os = "windows")]
     {
-        let is_sh = s
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("sh"));
         if is_sh && find_bash().is_none() {
             return Err(format!(
                 "{} 是 .sh 脚本，需要 bash 才能启动：请安装 Git for Windows，或改用同编号的 .bat",
@@ -428,7 +436,7 @@ pub fn start_script_keeping(
             && (other.running || other.loading)
             && kind_group(other.kind) == group
         {
-            stop_script(other);
+            super::stop::stop_script_unlocked(other);
             stopped.push(script_display_no(other));
         }
     }
@@ -486,10 +494,11 @@ pub fn start_script_keeping(
         let toks = parse_extra_args(&raw);
         toks.iter()
             .map(|t| {
-                if cfg!(target_os = "windows") {
-                    bat_quote_arg(t)
-                } else {
+                if is_sh {
                     sh_quote_arg(t)
+                } else {
+                    // 注入到 .bat/.cmd 文本的字面 % 必须写成 %%，否则 cmd 会展开 %VAR%
+                    bat_quote_arg(&t.replace('%', "%%"))
                 }
             })
             .collect::<Vec<_>>()
@@ -566,10 +575,11 @@ pub fn start_script_keeping(
                 extra_args.push(' ');
             }
             extra_args.push_str("--api-key ");
-            #[cfg(target_os = "windows")]
-            extra_args.push_str(&bat_quote_arg(&k));
-            #[cfg(not(target_os = "windows"))]
-            extra_args.push_str(&sh_quote_arg(&k));
+            if is_sh {
+                extra_args.push_str(&sh_quote_arg(&k));
+            } else {
+                extra_args.push_str(&bat_quote_arg(&k.replace('%', "%%")));
+            }
             strata_effective_key = Some(k);
         } else {
             strata_effective_key = metrics::extract_inline_api_key(&content).or_else(|| {
@@ -692,12 +702,16 @@ pub fn start_script_keeping(
             // Windows .bat/.cmd 统一走 format_win_cmd_batch_arg（双层引号包裹，保留已设置的 cwd / env / stdio）。
             use std::os::windows::process::CommandExt;
             let lp_str = launch_path.to_string_lossy().to_string();
-            if !crate::proc::has_win_cmd_meta(&lp_str) && !lp_str.ends_with('\\') {
-                cmd.raw_arg("/c")
-                    .raw_arg(crate::proc::format_win_cmd_batch_arg::<&str>(&lp_str, &[]));
-            } else {
-                cmd.args(["/c"]).arg(&launch_path);
+            if crate::proc::has_win_cmd_meta(&lp_str) || lp_str.ends_with('\\') {
+                return Err(crate::tf!(
+                    "拒绝启动：脚本路径包含不安全的 cmd 元字符或以反斜杠结尾：{}",
+                    lp_str
+                ));
             }
+            cmd.raw_arg("/d")
+                .raw_arg("/v:off")
+                .raw_arg("/c")
+                .raw_arg(crate::proc::format_win_cmd_batch_arg::<&str>(&lp_str, &[]));
             if s.kind == ScriptKind::Llama && !paths.llama.is_empty() {
                 cmd.env("LLAMA_DIR", &paths.llama);
             }
@@ -886,11 +900,14 @@ pub fn start_script_keeping(
 
     match out {
         Ok(mut child) => {
+            // spawn 成功后立刻登记 PID（Windows/Unix 统一），避免 350ms 等待窗内停止/重入漏认领。
+            record_launch_pid(&skey, child.id());
             // 起完等一小会儿：脚本里 cd / %WRAP% 失败会在毫秒级退出。
             // 这时若照报「已启动」就是在骗人，把退出码和日志尾行直接说出来。
             std::thread::sleep(std::time::Duration::from_millis(350));
             let early = child.try_wait();
             if let Ok(Some(st)) = early {
+                clear_launch_pid(&skey);
                 trace(&format!("[exit] 350ms 内已退出 code={:?}", st.code()));
                 let tail = read_tail_lines(&s.log_actual_path(), 4);
                 let last = tail
@@ -912,17 +929,15 @@ pub fn start_script_keeping(
                 ));
             }
             trace("[pass] 350ms 后仍存活");
-            set_port_override(&script_key(s), want_port);
+            set_port_override(&skey, want_port);
             if s.kind == ScriptKind::Llama {
                 let key = TuneParams::from_content(&s.read_content()).api_key;
                 metrics::set_port_api_key(want_port, &key);
             } else if s.kind == ScriptKind::Strata {
                 metrics::set_port_api_key(want_port, strata_effective_key.as_deref().unwrap_or(""));
             }
-            // 记下这个脚本自己起的 cmd/setsid pid：以后靠它认领端口，并在 Linux 后台回收防止僵尸进程。
-            let pid = child.id();
+            // Linux 后台回收子进程退出状态，防止僵尸进程。
             reap_in_background(child);
-            record_launch_pid(&script_key(s), pid);
             mark_guard.1 = false;
             let lan_note = if is_lan_override {
                 crate::tf!("，局域网端口 {}", port_override.unwrap_or("").trim())

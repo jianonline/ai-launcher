@@ -27,7 +27,20 @@ pub fn test_proxy(proxy: &str) -> (bool, String) {
         let ps = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
 try { \
   $ht = @{ Uri='https://api.github.com'; Method='Head'; TimeoutSec=8; UseBasicParsing=$true }; \
-  if ($env:AI_LAUNCHER_TEST_PROXY) { $ht['Proxy'] = $env:AI_LAUNCHER_TEST_PROXY }; \
+  if ($env:AI_LAUNCHER_TEST_PROXY) { \
+    $u = [Uri]$env:AI_LAUNCHER_TEST_PROXY; \
+    $ub = New-Object System.UriBuilder($u); $ub.UserName=''; $ub.Password=''; \
+    $ht['Proxy'] = $ub.Uri; \
+    if (-not [string]::IsNullOrEmpty($u.UserInfo)) { \
+      $idx = $u.UserInfo.IndexOf(':'); \
+      if ($idx -ge 0) { $usr=[Uri]::UnescapeDataString($u.UserInfo.Substring(0,$idx)); $pw=[Uri]::UnescapeDataString($u.UserInfo.Substring($idx+1)) } \
+      else { $usr=[Uri]::UnescapeDataString($u.UserInfo); $pw='' }; \
+      $sec = if ($pw.Length -gt 0) { ConvertTo-SecureString -String $pw -AsPlainText -Force } else { New-Object System.Security.SecureString }; \
+      $ht['ProxyCredential'] = New-Object System.Management.Automation.PSCredential($usr, $sec) \
+    } \
+  } else { \
+    [System.Net.WebRequest]::DefaultWebProxy = $null \
+  }; \
   $r = Invoke-WebRequest @ht; \
   Write-Output ('OK:' + [int]$r.StatusCode) \
 } catch { \
@@ -45,6 +58,14 @@ try { \
             "-Command",
             ps,
         ]);
+        cmd.env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
         if p.is_empty() {
             cmd.env_remove("AI_LAUNCHER_TEST_PROXY");
         } else {
@@ -86,6 +107,8 @@ try { \
         ]);
         cmd.env_remove("ALL_PROXY")
             .env_remove("all_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .env_remove("HTTPS_PROXY")
             .env_remove("https_proxy")
             .env_remove("HTTP_PROXY")
@@ -250,17 +273,42 @@ fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
 
     #[cfg(target_os = "windows")]
     let body = {
+        let p_low = proxy.trim().to_ascii_lowercase();
+        if p_low.starts_with("socks5://") || p_low.starts_with("socks5h://") {
+            return None;
+        }
         let ps = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              $h = @{{'User-Agent'='ai-launcher'}}; \
              if ($env:AI_LAUNCHER_GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:AI_LAUNCHER_GH_TOKEN }}; \
              $ht = @{{ Uri='{}'; Headers=$h; TimeoutSec=12 }}; \
-             if ($env:AI_LAUNCHER_PROXY) {{ $ht['Proxy'] = $env:AI_LAUNCHER_PROXY }}; \
+             if ($env:AI_LAUNCHER_PROXY) {{ \
+               $u = [Uri]$env:AI_LAUNCHER_PROXY; \
+               $ub = New-Object System.UriBuilder($u); $ub.UserName=''; $ub.Password=''; \
+               $ht['Proxy'] = $ub.Uri; \
+               if (-not [string]::IsNullOrEmpty($u.UserInfo)) {{ \
+                 $idx = $u.UserInfo.IndexOf(':'); \
+                 if ($idx -ge 0) {{ $usr=[Uri]::UnescapeDataString($u.UserInfo.Substring(0,$idx)); $pw=[Uri]::UnescapeDataString($u.UserInfo.Substring($idx+1)) }} \
+                 else {{ $usr=[Uri]::UnescapeDataString($u.UserInfo); $pw='' }}; \
+                 $sec = if ($pw.Length -gt 0) {{ ConvertTo-SecureString -String $pw -AsPlainText -Force }} else {{ New-Object System.Security.SecureString }}; \
+                 $ht['ProxyCredential'] = New-Object System.Management.Automation.PSCredential($usr, $sec) \
+               }} \
+             }} else {{ \
+               [System.Net.WebRequest]::DefaultWebProxy = $null \
+             }}; \
              try {{ (Invoke-RestMethod @ht) | ConvertTo-Json -Compress -Depth 10 }} catch {{ exit 1 }}",
             url.replace('\'', "''")
         );
         let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
+        cmd.env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
         if tok.is_empty() {
             cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
         } else {
@@ -284,6 +332,8 @@ fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
         c.args(["-fsSL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
         c.env_remove("ALL_PROXY")
             .env_remove("all_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .env_remove("HTTPS_PROXY")
             .env_remove("https_proxy")
             .env_remove("HTTP_PROXY")
@@ -383,7 +433,28 @@ pub fn platform_asset_name() -> Option<&'static str> {
     }
 }
 
-/// 从 release JSON 里挑选当前平台的资产（不匹配时回落 None，让上层用浏览器兜底）。
+fn is_allowed_github_asset_url(u: &str) -> bool {
+    if !u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || u.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let auth = u[8..].split(['/', '?', '#']).next().unwrap_or("");
+    if auth.is_empty() || auth.contains('@') {
+        return false;
+    }
+    let host = match auth.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return false,
+        None => auth,
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
+}
+
+/// 从 release JSON 里挑选当前平台的资产（不匹配或非 GitHub HTTPS 域名时回落 None，让上层用浏览器兜底）。
 pub(super) fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, Option<String>, Option<u64>, Option<String>) {
     let Some(want) = platform_asset_name() else {
         return (None, None, None, None);
@@ -401,15 +472,7 @@ pub(super) fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, 
             .get("browser_download_url")
             .and_then(|u| u.as_str())
             .map(str::trim)
-            .filter(|u| {
-                u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-                    && !u.chars().any(|c| c.is_control() || c.is_whitespace())
-                    && {
-                        let auth = u[8..].split(['/', '?', '#']).next().unwrap_or("");
-                        let host = auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth);
-                        !host.is_empty() && !host.starts_with(':')
-                    }
-            })
+            .filter(|u| is_allowed_github_asset_url(u))
             .map(str::to_string);
         let size = asset.get("size").and_then(|s| s.as_u64());
         let digest = asset
@@ -545,6 +608,36 @@ pub(super) fn parse_ifconfig_ipv4(raw: &str) -> Vec<String> {
     out
 }
 
+#[cfg(any(all(not(target_os = "windows"), not(target_os = "macos")), test))]
+fn parse_linux_ip_addr_ipv4(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut iter = line.split_whitespace();
+        if iter.position(|t| t == "inet").is_none() {
+            continue;
+        }
+        let Some(cidr) = iter.next() else {
+            continue;
+        };
+        let ip_part = cidr.split('/').next().unwrap_or(cidr);
+        if let Ok(ip) = ip_part.parse::<std::net::Ipv4Addr>() {
+            if ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+            {
+                continue;
+            }
+            let ip_s = ip.to_string();
+            if !out.contains(&ip_s) {
+                out.push(ip_s);
+            }
+        }
+    }
+    out
+}
+
 /// 本机局域网 IPv4 地址（去掉回环、169.254 链路本地与 0.0.0.0/广播/组播地址）。
 pub fn lan_ips() -> Vec<String> {
     #[cfg(target_os = "macos")]
@@ -581,6 +674,11 @@ pub fn lan_ips() -> Vec<String> {
                     out.push(ip_s);
                 }
             }
+        }
+        #[cfg(not(target_os = "windows"))]
+        if out.is_empty() {
+            let ip_raw = run_stdout("ip", &["-4", "-o", "addr", "show", "scope", "global"]);
+            out = parse_linux_ip_addr_ipv4(&ip_raw);
         }
         out
     }
@@ -661,6 +759,59 @@ pub fn open_firewall(port_range: &str) -> (bool, String) {
     {
         let _ = port_range;
         (true, crate::i18n::t("非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则").to_string())
+    }
+}
+
+#[cfg(test)]
+mod update_net_tests {
+    use super::*;
+
+    #[test]
+    fn pick_platform_asset_enforces_github_https_host_allowlist() {
+        let Some(want) = platform_asset_name() else {
+            return;
+        };
+        for ok_url in [
+            format!("https://github.com/org/repo/releases/download/v1/{want}"),
+            format!("https://objects.githubusercontent.com/bucket/{want}"),
+            format!("https://release-assets.githubusercontent.com/bucket/{want}"),
+            format!("https://GITHUB.COM:443/org/repo/releases/download/v1/{want}"),
+        ] {
+            let v = serde_json::json!({
+                "assets": [{ "name": want, "browser_download_url": ok_url, "size": 123 }]
+            });
+            let (name, url, _, _) = pick_platform_asset(&v);
+            assert_eq!(name.as_deref(), Some(want), "should accept {ok_url}");
+            assert_eq!(url.as_deref(), Some(ok_url.as_str()));
+        }
+
+        for bad_url in [
+            format!("http://github.com/org/repo/releases/download/v1/{want}"),
+            format!("https://evil.example/{want}"),
+            format!("https://github.com@evil.example/{want}"),
+            format!("https://github.com:8443/org/repo/{want}"),
+            format!("https://x/{want}"),
+        ] {
+            let v = serde_json::json!({
+                "assets": [{ "name": want, "browser_download_url": bad_url, "size": 123 }]
+            });
+            let (name, url, _, _) = pick_platform_asset(&v);
+            assert_eq!(name, None, "should reject {bad_url}");
+            assert_eq!(url, None, "should reject {bad_url}");
+        }
+    }
+
+    #[test]
+    fn parse_linux_ip_addr_ipv4_extracts_global_addresses() {
+        let sample = "\
+1: lo    inet 127.0.0.1/8 scope host lo\n\
+2: eth0    inet 192.168.10.25/24 brd 192.168.10.255 scope global eth0\n\
+3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n\
+4: link    inet 169.254.1.2/16 scope link link\n";
+        assert_eq!(
+            parse_linux_ip_addr_ipv4(sample),
+            vec!["192.168.10.25".to_string(), "172.17.0.1".to_string()]
+        );
     }
 }
 

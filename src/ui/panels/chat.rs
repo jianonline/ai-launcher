@@ -21,6 +21,8 @@ pub(crate) struct ActiveChatTarget {
     pub(crate) running: bool,
     pub(crate) loading: bool,
     pub(crate) strata_target: Option<UsageStrata>,
+    pub(crate) api_key: String,
+    pub(crate) no_api_key: bool,
     pub(crate) is_vision: bool,
     pub(crate) default_reasoning: String,
     pub(crate) default_effort: String,
@@ -203,6 +205,7 @@ impl App {
                     cache_id: mkey.clone(),
                     preset: script::strata_model_preset(m),
                     no_api_key: m.params.no_api_key,
+                    api_key: m.params.api_key.clone(),
                 })
             } else {
                 None
@@ -227,6 +230,8 @@ impl App {
                     running: r,
                     loading: l || launching,
                     strata_target,
+                    api_key: m.params.api_key.clone(),
+                    no_api_key: m.params.no_api_key,
                     is_vision: !m.mmproj.trim().is_empty(),
                     default_reasoning: m.params.reasoning.trim().to_ascii_lowercase(),
                     default_effort: m.params.reasoning_effort.trim().to_ascii_lowercase(),
@@ -283,6 +288,9 @@ impl App {
                     running: is_running,
                     loading: is_loading,
                     strata_target,
+                    api_key: String::new(),
+                    no_api_key: s.kind == ScriptKind::Llama
+                        && script::script_has_no_api_key(&s.read_content()),
                     is_vision: has_vis,
                     default_reasoning: def_r.trim().to_ascii_lowercase(),
                     default_effort: def_e.trim().to_ascii_lowercase(),
@@ -544,6 +552,8 @@ impl App {
         }
         let engine_owned = target.engine.clone();
         let strata_target = target.strata_target.clone();
+        let api_key_owned = target.api_key.clone();
+        let no_api_key = target.no_api_key;
         let temp = self.chat_ui.temperature;
         let max_tok = self.chat_ui.max_tokens;
         let raw_effort = if !sess.thinking_effort.trim().is_empty() {
@@ -566,7 +576,12 @@ impl App {
         });
 
         std::thread::spawn(move || {
-            let bearer = resolve_chat_bearer(strata_target.as_ref(), &port_owned);
+            let bearer = resolve_chat_bearer(
+                strata_target.as_ref(),
+                &port_owned,
+                &api_key_owned,
+                no_api_key,
+            );
             let res = script::stream_chat_completion(
                 &engine_owned,
                 &port_owned,
@@ -611,14 +626,19 @@ impl App {
         let is_streaming = self.chat_ui.streaming.is_some();
         let dark = ui_dark_ctx(ctx);
 
+        let confirm_timeout = Duration::from_secs(5);
         if let Some((_, t)) = self.chat_ui.confirm_delete_session {
-            if t.elapsed() >= Duration::from_secs(5) {
+            if t.elapsed() >= confirm_timeout {
                 self.chat_ui.confirm_delete_session = None;
+            } else {
+                ctx.request_repaint_after(confirm_timeout.saturating_sub(t.elapsed()));
             }
         }
         if let Some((_, t)) = self.chat_ui.confirm_clear_session {
-            if t.elapsed() >= Duration::from_secs(5) {
+            if t.elapsed() >= confirm_timeout {
                 self.chat_ui.confirm_clear_session = None;
+            } else {
+                ctx.request_repaint_after(confirm_timeout.saturating_sub(t.elapsed()));
             }
         }
 
@@ -2096,18 +2116,22 @@ impl App {
                 send_prompt = Some((starter, None));
             }
         }
-        if regen_req {
+        if regen_req && self.chat_ui.streaming.is_none() {
             if let (Some(target), Some(ref sid)) = (can_talk_target.clone(), self.chat_ui.active_session_id.clone()) {
-                let can_regen = self.chat_store.get(sid).is_some_and(|s| {
-                    s.messages.len() >= 2
-                        && s.messages.last().is_some_and(|m| m.role == ChatRole::Assistant)
-                });
+                let valid_port = !script::normalize_port_token(&target.port).is_empty();
+                let can_regen = valid_port
+                    && self.chat_store.get(sid).is_some_and(|s| {
+                        s.messages.len() >= 2
+                            && s.messages.last().is_some_and(|m| m.role == ChatRole::Assistant)
+                    });
                 if can_regen {
                     if let Some(s) = self.chat_store.get_mut(sid) {
                         s.messages.pop();
                     }
                     let _ = self.chat_store.save();
                     self.spawn_chat_stream_for_session(ctx, sid, &target);
+                } else if !valid_port {
+                    self.set_msg(i18n::t("当前目标未配置有效端口"), true);
                 }
             }
         }

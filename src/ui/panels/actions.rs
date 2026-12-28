@@ -3,8 +3,13 @@
 use crate::*;
 use egui_phosphor::regular as icons;
 
-/// 统一解析运行中推理端口的 Bearer API Key（Strata 脚本 / Strata 直启预设 / llama.cpp 端口密钥）。
-pub(super) fn resolve_chat_bearer(strata_target: Option<&UsageStrata>, port: &str) -> Option<String> {
+/// 统一解析运行中推理端口的 Bearer API Key（Strata 脚本 / Strata 直启预设 / llama.cpp 模型或端口密钥）。
+pub(super) fn resolve_chat_bearer(
+    strata_target: Option<&UsageStrata>,
+    port: &str,
+    model_api_key: &str,
+    no_api_key: bool,
+) -> Option<String> {
     match strata_target {
         Some(UsageStrata::Script(sc)) => {
             script::resolve_strata_api_key(sc).or_else(|| {
@@ -19,20 +24,30 @@ pub(super) fn resolve_chat_bearer(strata_target: Option<&UsageStrata>, port: &st
             cache_id,
             preset,
             no_api_key,
-        }) => {
-            let gk = script::global_strata_api_key();
-            let gkt = gk.trim();
-            if !gkt.is_empty() && script::valid_api_key(gkt) {
-                Some(gkt.to_string())
-            } else if *no_api_key {
-                None
-            } else {
-                script::port_api_key_for(port)
-                    .or_else(|| script::resolve_strata_preset_key(cache_id, preset))
-            }
-        }
-        None => script::port_api_key_for(port),
+            api_key,
+        }) => crate::router::resolve_backend_bearer(
+            api_key,
+            *no_api_key,
+            true,
+            &script::global_strata_api_key(),
+            script::port_api_key_for(port),
+            || script::resolve_strata_preset_key(cache_id, preset),
+        ),
+        None => crate::router::resolve_backend_bearer(
+            model_api_key,
+            no_api_key,
+            false,
+            "",
+            script::port_api_key_for(port),
+            || None,
+        ),
     }
+}
+
+pub(crate) enum StrataImportResult {
+    Imported(std::path::PathBuf),
+    Jumped(std::path::PathBuf),
+    Failed,
 }
 
 impl App {
@@ -91,14 +106,14 @@ impl App {
         &mut self,
         cfg_path: &std::path::Path,
         target_tab: Tab,
-    ) -> bool {
+    ) -> StrataImportResult {
         if let Some(existing) =
             script::find_existing_script_for_strata_json(&self.scripts, cfg_path)
         {
             let no = format!("{}{}", script::no_prefix(existing.kind), existing.num);
             let name = existing.name.clone();
             let path = existing.path.clone();
-            self.selected = Some(SelectedItem::Script(path));
+            self.selected = Some(SelectedItem::Script(path.clone()));
             self.tab = target_tab;
             self.strata_meta_path = None;
             self.strata_params_num = None;
@@ -108,7 +123,7 @@ impl App {
                 crate::tf!("该 Strata 配置已导入为脚本 {} · {}，已为你跳转", no, name),
                 false,
             );
-            return true;
+            return StrataImportResult::Jumped(path);
         }
         match script::import_strata_json_config(
             cfg_path,
@@ -121,7 +136,7 @@ impl App {
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_string();
-                self.selected = Some(SelectedItem::Script(dst));
+                self.selected = Some(SelectedItem::Script(dst.clone()));
                 self.tab = target_tab;
                 self.strata_meta_path = None;
                 self.strata_params_num = None;
@@ -129,11 +144,11 @@ impl App {
                 self.detail_strata_cfg_key = None;
                 self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
                 self.refresh();
-                true
+                StrataImportResult::Imported(dst)
             }
             Err(e) => {
                 self.set_msg(e, true);
-                false
+                StrataImportResult::Failed
             }
         }
     }
@@ -217,14 +232,17 @@ impl App {
         };
         let mut import_cfg: Option<std::path::PathBuf> = None;
         let mut kill_pid_now: Option<u32> = None;
-        let confirming = self.confirm_kill_pid.is_some_and(|(p, t)| {
-            p == occ.pid && t.elapsed() < std::time::Duration::from_secs(6)
-        });
-        if self
+        let confirm_timeout = std::time::Duration::from_secs(6);
+        let confirming = self
             .confirm_kill_pid
-            .is_some_and(|(_, t)| t.elapsed() >= std::time::Duration::from_secs(6))
-        {
-            self.confirm_kill_pid = None;
+            .is_some_and(|(p, t)| p == occ.pid && t.elapsed() < confirm_timeout);
+        if let Some((_, t)) = self.confirm_kill_pid {
+            if t.elapsed() >= confirm_timeout {
+                self.confirm_kill_pid = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(confirm_timeout.saturating_sub(t.elapsed()));
+            }
         }
         let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
         ui.add_space(6.0);
@@ -303,11 +321,17 @@ impl App {
             let port_owned = port.to_string();
             if self.spawn_bg_ui(ui.ctx(), move || {
                 if script::port_proc(&port_owned).is_some_and(|(cur_pid, _)| cur_pid == pid) {
-                    script::kill_pid_tree(pid);
+                    let res = script::kill_pid_tree(pid);
                     script::invalidate_port_cache();
-                    BgUiResult::KilledExternalPid {
-                        pid,
-                        port: port_owned,
+                    match res {
+                        Ok(()) => BgUiResult::KilledExternalPid {
+                            pid,
+                            port: port_owned,
+                        },
+                        Err(e) => BgUiResult::Toast {
+                            msg: crate::tf!("结束外部进程（PID {}）失败：{}", pid, e),
+                            err: true,
+                        },
                     }
                 } else {
                     script::invalidate_port_cache();
@@ -609,11 +633,37 @@ impl App {
             let max_tok = self.quick_chat_max_tokens;
             let port_owned = script::normalize_port_token(port);
             let tk = target_key.to_string();
+            let (model_api_key, model_no_api_key) = if strata_target.is_none() {
+                if let Some(mname) = target_key.strip_prefix("m:") {
+                    self.model_store
+                        .models
+                        .iter()
+                        .find(|m| m.name == mname)
+                        .map(|m| (m.params.api_key.clone(), m.params.no_api_key))
+                        .unwrap_or_default()
+                } else if let Some(skey) = target_key.strip_prefix("s:") {
+                    let no_key = self
+                        .scripts
+                        .iter()
+                        .find(|s| script::script_key(s) == skey)
+                        .is_some_and(|s| script::script_has_no_api_key(&s.read_content()));
+                    (String::new(), no_key)
+                } else {
+                    (String::new(), false)
+                }
+            } else {
+                (String::new(), false)
+            };
             let results = self.bg_ui_results.clone();
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(busy_q);
-                let bearer = resolve_chat_bearer(strata_target.as_ref(), &port_owned);
+                let bearer = resolve_chat_bearer(
+                    strata_target.as_ref(),
+                    &port_owned,
+                    &model_api_key,
+                    model_no_api_key,
+                );
                 let res = script::quick_chat_messages_test(
                     &port_owned,
                     &hist,
@@ -628,6 +678,7 @@ impl App {
                     .push(BgUiResult::QuickChatDone {
                         target_key: tk,
                         res,
+                        is_bench: false,
                     });
                 ctx.request_repaint();
             });
@@ -759,12 +810,7 @@ impl App {
             name = format!("{} ({})", base_name, suffix);
             suffix += 1;
         }
-        let file_size = total_model_file_size_with_shards(
-            std::path::Path::new(&mpath),
-            &std::collections::BTreeMap::new(),
-            &params.shard,
-            &script::global_model_dirs(),
-        );
+        let file_size = total_model_file_size(std::path::Path::new(&mpath));
         let arch = if script::is_strata_file(&mpath) {
             String::new()
         } else {

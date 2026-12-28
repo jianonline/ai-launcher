@@ -360,6 +360,7 @@ impl LlamaModel {
     fn sync_shared_params_to_other(
         active_is_strata: bool,
         is_strata_file: bool,
+        shape: &str,
         prev: &ModelParams,
         curr: &ModelParams,
         other: &mut ModelParams,
@@ -423,8 +424,8 @@ impl LlamaModel {
         {
             let e = curr.reasoning_effort.trim().to_ascii_lowercase();
             if active_is_strata {
-                // llama.cpp --reasoning-effort 不接受 "off"，Strata 切 off 时清空 effort 防止启动报错
-                if e == "off" {
+                // llama.cpp --reasoning-effort 不接受 "off"/"none"，Strata 切 off/none 时清空 effort 防止启动报错
+                if e == "off" || e == "none" {
                     other.reasoning_effort.clear();
                 } else if matches!(
                     e.as_str(),
@@ -432,7 +433,7 @@ impl LlamaModel {
                 ) {
                     other.reasoning_effort = e;
                 }
-            } else if let Some(norm) = normalize_effort_for_strata(&e) {
+            } else if let Some(norm) = normalize_effort_for_strata_shape(&e, shape) {
                 other.reasoning_effort = norm;
             }
         }
@@ -489,6 +490,9 @@ impl LlamaModel {
             params: self.params.clone(),
             bench: prev_bench,
         };
+        let shape = crate::script::identify_strata_model(self)
+            .map(|si| si.shape)
+            .unwrap_or_default();
         if is_strata {
             self.strata_profile = Some(profile);
             if let (Some(prev), Some(other)) = (prev_params.as_ref(), self.llama_profile.as_mut()) {
@@ -496,6 +500,7 @@ impl LlamaModel {
                     Self::sync_shared_params_to_other(
                         true,
                         is_s_file,
+                        &shape,
                         prev,
                         &self.params,
                         &mut other.params,
@@ -510,6 +515,7 @@ impl LlamaModel {
                     Self::sync_shared_params_to_other(
                         false,
                         is_s_file,
+                        &shape,
                         prev,
                         &self.params,
                         &mut other.params,
@@ -643,7 +649,7 @@ impl LlamaModel {
         let eff = old.reasoning_effort.trim().to_ascii_lowercase();
         if matches!(eff.as_str(), "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
             np.reasoning_effort = eff;
-        } else if eff == "off" && np.reasoning.trim().is_empty() {
+        } else if (eff == "off" || eff == "none") && np.reasoning.trim().is_empty() {
             np.reasoning = "off".to_string();
         }
         if old.no_api_key {
@@ -696,7 +702,10 @@ impl LlamaModel {
             }
         }
         if np.reasoning_effort.trim().is_empty() {
-            if let Some(norm) = normalize_effort_for_strata(&old.reasoning_effort) {
+            let shape = crate::script::identify_strata_model(self)
+                .map(|si| si.shape)
+                .unwrap_or_default();
+            if let Some(norm) = normalize_effort_for_strata_shape(&old.reasoning_effort, &shape) {
                 if !norm.is_empty() {
                     np.reasoning_effort = norm;
                 }
@@ -1098,6 +1107,83 @@ pub struct ModelStore {
 static MODELS_LOAD_IO_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 规范化无绑定具体 shape（预设或无法识别系列的自定义 Strata 模型）的 `reasoning_effort`：
+/// 保留各家族合法档位的并集（`"" | "none" | "off" | "low" | "medium" | "high" | "xhigh" | "max"`），
+/// 将 `"minimal"` 映射为 `"low"`，其余非法值清空。
+fn normalize_shapeless_strata_effort(raw: &str) -> String {
+    let eff = raw.trim().to_ascii_lowercase();
+    match eff.as_str() {
+        "minimal" => "low".to_string(),
+        "" | "none" | "off" | "low" | "medium" | "high" | "xhigh" | "max" => eff,
+        _ => String::new(),
+    }
+}
+
+/// 解析模型对应的已知 Strata shape；若模型未识别出具体家族（如重命名的 `.strata` 文件，
+/// `identify_strata_series_from_fields` 返回 `None` 或仅命中 `cli_family == None` 的泛型兜底），
+/// 返回 `None`，以便上层保留各家族合法 `reasoning_effort` 的并集。
+pub(crate) fn known_strata_shape(m: &LlamaModel) -> Option<String> {
+    crate::script::identify_strata_series_from_fields(&m.arch, "", &m.name, &m.path)
+        .filter(|si| si.cli_family.is_some())
+        .map(|si| si.shape)
+}
+
+/// 清洗 Strata 引擎参数：清空已退役的 `qwen4_route`、按 shape（`None` 时保留各家族合法并集）
+/// 规范化 `reasoning_effort`，并剔除误写入文件路径的非枚举 `--mtp`（仅保留 `on`/`off`/`auto`）。
+pub(crate) fn sanitize_strata_params(p: &mut ModelParams, shape: Option<&str>) {
+    p.qwen4_route.clear();
+    p.reasoning_effort = match shape {
+        Some(s) => normalize_effort_for_strata_shape(&p.reasoning_effort, s).unwrap_or_default(),
+        None => normalize_shapeless_strata_effort(&p.reasoning_effort),
+    };
+    let mtp = p.mtp.trim();
+    if !mtp.is_empty()
+        && !mtp.eq_ignore_ascii_case("on")
+        && !mtp.eq_ignore_ascii_case("off")
+        && !mtp.eq_ignore_ascii_case("auto")
+    {
+        p.mtp.clear();
+    }
+}
+
+/// 加载后自愈历史脏字段（已退役的 qwen4_route、按 shape 规范化的 reasoning_effort、
+/// 误写入文件路径的 --mtp（允许 on/off/auto）、.strata 误配 llama 引擎、以及非标准端口字符串）。
+fn sanitize_loaded_store_inner(store: &mut ModelStore) {
+    for m in &mut store.models {
+        // 自愈历史异常：.strata 文件不可指定为 llama 引擎
+        if crate::script::is_strata_file(&m.path)
+            && m.engine.trim().eq_ignore_ascii_case("llama")
+        {
+            m.engine = "strata".to_string();
+        }
+        // 自愈手工编辑或历史配置中的脏端口（前导零/空白/非法字符）
+        m.port = crate::script::normalize_port_token(&m.port);
+        for prof in [&mut m.llama_profile, &mut m.strata_profile]
+            .into_iter()
+            .flatten()
+        {
+            prof.port = crate::script::normalize_port_token(&prof.port);
+            prof.params.qwen4_route.clear();
+        }
+        m.params.qwen4_route.clear();
+        m.tuned.qwen4_route.clear();
+        let shape = known_strata_shape(m);
+        if crate::script::resolve_engine(m) == "strata" {
+            sanitize_strata_params(&mut m.params, shape.as_deref());
+            sanitize_strata_params(&mut m.tuned, shape.as_deref());
+        }
+        if let Some(sp) = m.strata_profile.as_mut() {
+            sanitize_strata_params(&mut sp.params, shape.as_deref());
+        }
+    }
+    for p in &mut store.presets {
+        p.params.qwen4_route.clear();
+        if p.engine.trim().eq_ignore_ascii_case("strata") {
+            sanitize_strata_params(&mut p.params, None);
+        }
+    }
+}
+
 impl ModelStore {
     pub fn store_path() -> PathBuf {
         let dir = crate::script::scripts_dir();
@@ -1116,57 +1202,7 @@ impl ModelStore {
     /// 加载后自愈历史脏字段（已退役的 qwen4_route、按 shape 规范化的 reasoning_effort、
     /// 误写入文件路径的 --mtp（允许 on/off/auto）、.strata 误配 llama 引擎、以及非标准端口字符串）。
     fn sanitize_loaded_store(store: &mut Self) {
-        fn sanitize_strata_params(p: &mut ModelParams, shape: &str) {
-            p.qwen4_route.clear();
-            p.reasoning_effort =
-                normalize_effort_for_strata_shape(&p.reasoning_effort, shape).unwrap_or_default();
-            let mtp = p.mtp.trim();
-            if !mtp.is_empty()
-                && !mtp.eq_ignore_ascii_case("on")
-                && !mtp.eq_ignore_ascii_case("off")
-                && !mtp.eq_ignore_ascii_case("auto")
-            {
-                p.mtp.clear();
-            }
-        }
-
-        for m in &mut store.models {
-            // 自愈历史异常：.strata 文件不可指定为 llama 引擎
-            if crate::script::is_strata_file(&m.path)
-                && m.engine.trim().eq_ignore_ascii_case("llama")
-            {
-                m.engine = "strata".to_string();
-            }
-            // 自愈手工编辑或历史配置中的脏端口（前导零/空白/非法字符）
-            m.port = crate::script::normalize_port_token(&m.port);
-            for prof in [&mut m.llama_profile, &mut m.strata_profile]
-                .into_iter()
-                .flatten()
-            {
-                prof.port = crate::script::normalize_port_token(&prof.port);
-                prof.params.qwen4_route.clear();
-            }
-            m.params.qwen4_route.clear();
-            m.tuned.qwen4_route.clear();
-            let shape = crate::script::identify_strata_series_from_fields(
-                &m.arch, "", &m.name, &m.path,
-            )
-            .map(|si| si.shape)
-            .unwrap_or_default();
-            if crate::script::resolve_engine(m) == "strata" {
-                sanitize_strata_params(&mut m.params, &shape);
-                sanitize_strata_params(&mut m.tuned, &shape);
-            }
-            if let Some(sp) = m.strata_profile.as_mut() {
-                sanitize_strata_params(&mut sp.params, &shape);
-            }
-        }
-        for p in &mut store.presets {
-            p.params.qwen4_route.clear();
-            if p.engine.trim().eq_ignore_ascii_case("strata") {
-                sanitize_strata_params(&mut p.params, "");
-            }
-        }
+        sanitize_loaded_store_inner(store);
     }
 
     pub fn load() -> Self {
@@ -1946,7 +1982,7 @@ mod tests {
     #[test]
     fn test_sanitize_loaded_store_cleans_retired_and_invalid_fields() {
         let mut m = LlamaModel {
-            name: "Qwen4".into(),
+            name: "Qwen4-35B-A3B".into(),
             path: "/tmp/qwen4.strata".into(),
             engine: "llama".into(),
             port: "08080".into(),
@@ -1997,7 +2033,91 @@ mod tests {
         assert!(sp.params.mtp.is_empty());
         let p = &store.presets[0];
         assert!(p.params.qwen4_route.is_empty());
-        assert_eq!(p.params.reasoning_effort, "high");
+        assert_eq!(p.params.reasoning_effort, "medium");
         assert!(p.params.mtp.is_empty());
+    }
+
+    #[test]
+    fn test_sanitize_loaded_store_preserves_valid_shapeless_preset_efforts() {
+        let valid_efforts = ["", "none", "off", "low", "medium", "high", "xhigh", "max"];
+        let mut presets: Vec<TunePreset> = valid_efforts
+            .iter()
+            .map(|e| TunePreset {
+                name: format!("p_{e}"),
+                engine: "strata".into(),
+                params: ModelParams {
+                    reasoning_effort: format!(" {} ", e.to_ascii_uppercase()),
+                    ..ModelParams::default()
+                },
+            })
+            .collect();
+        presets.push(TunePreset {
+            name: "p_minimal".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                reasoning_effort: "minimal".into(),
+                ..ModelParams::default()
+            },
+        });
+        presets.push(TunePreset {
+            name: "p_invalid".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                reasoning_effort: "ultra".into(),
+                ..ModelParams::default()
+            },
+        });
+        let mut store = ModelStore {
+            models: Vec::new(),
+            presets,
+        };
+        ModelStore::sanitize_loaded_store(&mut store);
+        for (i, expected) in valid_efforts.iter().enumerate() {
+            assert_eq!(store.presets[i].params.reasoning_effort, *expected);
+        }
+        assert_eq!(store.presets[valid_efforts.len()].params.reasoning_effort, "low");
+        assert!(store.presets.last().unwrap().params.reasoning_effort.is_empty());
+    }
+
+    #[test]
+    fn test_sanitize_loaded_store_preserves_renamed_strata_model_efforts() {
+        let cases = [
+            ("medium", "medium"),
+            ("none", "none"),
+            ("max", "max"),
+            ("minimal", "low"),
+            ("ultra", ""),
+        ];
+        for (raw, expected) in cases {
+            let mut m = LlamaModel {
+                name: "MyCustom".into(),
+                path: "custom.strata".into(),
+                arch: String::new(),
+                engine: "strata".into(),
+                ..Default::default()
+            };
+            m.params.reasoning_effort = raw.into();
+            m.tuned.reasoning_effort = raw.into();
+            m.strata_profile = Some(EngineProfile {
+                params: ModelParams {
+                    reasoning_effort: raw.into(),
+                    ..ModelParams::default()
+                },
+                ..Default::default()
+            });
+            let mut store = ModelStore {
+                models: vec![m],
+                presets: Vec::new(),
+            };
+            ModelStore::sanitize_loaded_store(&mut store);
+            let m = &store.models[0];
+            assert_eq!(m.params.reasoning_effort, expected, "params effort for {raw}");
+            assert_eq!(m.tuned.reasoning_effort, expected, "tuned effort for {raw}");
+            assert_eq!(
+                m.strata_profile.as_ref().unwrap().params.reasoning_effort,
+                expected,
+                "strata_profile effort for {raw}"
+            );
+        }
     }
 }

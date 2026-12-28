@@ -181,14 +181,23 @@ impl App {
                         }
                         if let Some(idx) = linked_idx {
                             let prev_mm = self.model_store.models[idx].mmproj.clone();
+                            let prev_vis = self.model_store.models[idx].params.vision.clone();
                             let name = self.model_store.models[idx].name.clone();
                             self.model_store.models[idx].mmproj = vp_str.clone();
+                            if prev_vis.eq_ignore_ascii_case("off") {
+                                self.model_store.models[idx].params.vision.clear();
+                                self.model_store.models[idx].sync_active_profile();
+                            }
                             if self.save_models() {
                                 self.edit_key = None;
                                 self.sync_router();
                                 self.set_msg(crate::tf!("视觉文件已下载并自动关联到 {}", name), false);
                             } else {
                                 self.model_store.models[idx].mmproj = prev_mm;
+                                if prev_vis.eq_ignore_ascii_case("off") {
+                                    self.model_store.models[idx].params.vision = prev_vis;
+                                    self.model_store.models[idx].sync_active_profile();
+                                }
                             }
                         } else {
                             let fname = vp
@@ -855,50 +864,102 @@ impl App {
                         }
                     }
                 }
-                BgUiResult::QuickChatDone { target_key, res } => {
+                BgUiResult::QuickChatDone {
+                    target_key,
+                    res,
+                    is_bench,
+                } => {
                     self.quick_chat_busy
                         .store(false, std::sync::atomic::Ordering::SeqCst);
-                    if let Ok(ref rep) = res {
-                        let pending = std::mem::take(&mut self.quick_chat_pending_prompt);
-                        if !pending.is_empty() {
-                            if self.quick_chat_history.0 != target_key {
-                                self.quick_chat_history = (target_key.clone(), Vec::new());
-                            }
-                            let still_same_prompt = self.quick_chat_prompt.trim() == pending;
-                            self.quick_chat_history
-                                .1
-                                .push((pending, rep.content.trim().to_string()));
-                            if self.quick_chat_history.1.len() > 10 {
-                                self.quick_chat_history.1.remove(0);
-                            }
-                            if still_same_prompt {
-                                self.quick_chat_image = None;
-                                self.quick_chat_prompt.clear();
-                            }
-                        }
-                        if let Some(mname) = target_key.strip_prefix("m:") {
-                            if let Some(tg) = rep.tps.filter(|x| x.is_finite() && *x > 0.0) {
-                                if let Some(idx) =
-                                    self.model_store.models.iter().position(|x| x.name == mname)
-                                {
-                                    let prev = self.model_store.models[idx].clone();
-                                    let eng = script::resolve_engine(&self.model_store.models[idx]);
-                                    let pp = rep
-                                        .prompt_tps
-                                        .filter(|x| x.is_finite() && *x >= 0.0)
-                                        .unwrap_or(0.0);
-                                    self.model_store.models[idx].record_engine_bench(eng, pp, tg);
-                                    if !self.save_models() {
-                                        self.model_store.models[idx] = prev;
+                    if is_bench {
+                        match res {
+                            Ok(ref rep) => {
+                                let mname_opt = target_key.strip_prefix("m:");
+                                let tg_opt = rep.tps.filter(|x| x.is_finite() && *x > 0.0);
+                                let mut saved_ok = true;
+                                if let (Some(mname), Some(tg)) = (mname_opt, tg_opt) {
+                                    if let Some(idx) =
+                                        self.model_store.models.iter().position(|x| x.name == mname)
+                                    {
+                                        let prev = self.model_store.models[idx].clone();
+                                        let eng = script::resolve_engine(&self.model_store.models[idx]);
+                                        let pp = rep
+                                            .prompt_tps
+                                            .filter(|x| x.is_finite() && *x >= 0.0)
+                                            .unwrap_or(0.0);
+                                        self.model_store.models[idx].record_engine_bench(eng, pp, tg);
+                                        if !self.save_models() {
+                                            self.model_store.models[idx] = prev;
+                                            saved_ok = false;
+                                        }
+                                    }
+                                }
+                                if saved_ok {
+                                    let label = mname_opt.unwrap_or(&target_key);
+                                    if let Some(tg) = tg_opt {
+                                        self.set_msg(
+                                            crate::tf!(
+                                                "标准测速完成：{} 解码 {} t/s",
+                                                label,
+                                                format!("{:.1}", tg)
+                                            ),
+                                            false,
+                                        );
+                                    } else {
+                                        self.set_msg(
+                                            crate::tf!("标准测速完成：{}", label),
+                                            false,
+                                        );
                                     }
                                 }
                             }
+                            Err(ref e) => {
+                                self.set_msg(crate::tf!("标准测速失败：{}", e), true);
+                            }
                         }
-                    } else if let Err(ref e) = res {
-                        self.quick_chat_pending_prompt.clear();
-                        self.set_msg(crate::tf!("请求失败：{}", e), true);
+                    } else {
+                        if let Ok(ref rep) = res {
+                            let pending = std::mem::take(&mut self.quick_chat_pending_prompt);
+                            if !pending.is_empty() {
+                                if self.quick_chat_history.0 != target_key {
+                                    self.quick_chat_history = (target_key.clone(), Vec::new());
+                                }
+                                let still_same_prompt = self.quick_chat_prompt.trim() == pending;
+                                self.quick_chat_history
+                                    .1
+                                    .push((pending, rep.content.trim().to_string()));
+                                if self.quick_chat_history.1.len() > 10 {
+                                    self.quick_chat_history.1.remove(0);
+                                }
+                                if still_same_prompt {
+                                    self.quick_chat_image = None;
+                                    self.quick_chat_prompt.clear();
+                                }
+                            }
+                            if let Some(mname) = target_key.strip_prefix("m:") {
+                                if let Some(tg) = rep.tps.filter(|x| x.is_finite() && *x > 0.0) {
+                                    if let Some(idx) =
+                                        self.model_store.models.iter().position(|x| x.name == mname)
+                                    {
+                                        let prev = self.model_store.models[idx].clone();
+                                        let eng = script::resolve_engine(&self.model_store.models[idx]);
+                                        let pp = rep
+                                            .prompt_tps
+                                            .filter(|x| x.is_finite() && *x >= 0.0)
+                                            .unwrap_or(0.0);
+                                        self.model_store.models[idx].record_engine_bench(eng, pp, tg);
+                                        if !self.save_models() {
+                                            self.model_store.models[idx] = prev;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Err(ref e) = res {
+                            self.quick_chat_pending_prompt.clear();
+                            self.set_msg(crate::tf!("请求失败：{}", e), true);
+                        }
+                        self.quick_chat_result = Some((target_key, res));
                     }
-                    self.quick_chat_result = Some((target_key, res));
                 }
                 BgUiResult::AutoScanModelCompanions {
                     model_name,
@@ -1606,7 +1667,7 @@ impl App {
                         let cur_b = script::norm_path_cmp(self.hardlink_tool.dup_path_b.trim());
                         let rep_a = script::norm_path_cmp(rep.path_a.trim());
                         let rep_b = script::norm_path_cmp(rep.path_b.trim());
-                        if !cur_a.is_empty() && !cur_b.is_empty() && (cur_a != rep_a || cur_b != rep_b) {
+                        if cur_a != rep_a || cur_b != rep_b {
                             continue;
                         }
                         let msg = match &rep.verdict {
@@ -1725,11 +1786,14 @@ impl App {
         if let Some(res) = switch_res {
             let (msg, failed) = match res {
                 BgActionResult::StartScript { tkey, stopped, msg, failed } => {
-                    let affects_dialog = self
-                        .scripts
-                        .iter()
-                        .find(|s| script::script_key(s) == tkey)
-                        .is_none_or(|s| script::kind_group(s.kind) == 0);
+                    let key_is_dialog = |k: &str| {
+                        self.scripts
+                            .iter()
+                            .find(|s| script::script_key(s) == k)
+                            .is_none_or(|s| script::kind_group(s.kind) == 0)
+                    };
+                    let affects_dialog =
+                        key_is_dialog(&tkey) || stopped.iter().any(|k| key_is_dialog(k));
                     for k in &stopped {
                         self.launching.remove(k);
                         self.was_running.remove(k);
@@ -1800,7 +1864,20 @@ impl App {
                     }
                     (msg, false)
                 }
-                BgActionResult::Message { stopped, msg, failed } => {
+                BgActionResult::Message {
+                    target_key,
+                    is_stop,
+                    stopped,
+                    msg,
+                    failed,
+                } => {
+                    let key_is_dialog = |k: &str| {
+                        self.scripts
+                            .iter()
+                            .find(|s| script::script_key(s) == k)
+                            .is_none_or(|s| script::kind_group(s.kind) == 0)
+                    };
+                    let stopped_dialog = stopped.iter().any(|k| key_is_dialog(k));
                     for k in &stopped {
                         self.launching.remove(k);
                         self.was_running.remove(k);
@@ -1811,8 +1888,52 @@ impl App {
                             self.router.clear_resident(mname);
                         }
                     }
-                    self.reset_strata_probe_state(true);
-                    *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let is_res = target_key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("m:"))
+                        .is_some_and(|n| {
+                            self.config
+                                .router_resident_models
+                                .iter()
+                                .any(|r| r.eq_ignore_ascii_case(n))
+                        });
+                    let matches_strata = target_key.as_deref().is_some_and(|tk| {
+                        self.strata_probe_at.as_ref().is_some_and(|(k, _)| k == tk)
+                            || self
+                                .strata_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .is_some_and(|(k, _)| k == tk)
+                    });
+                    if let Some(ref tk) = target_key {
+                        if is_stop {
+                            self.launching.remove(tk);
+                            self.was_running.remove(tk);
+                            if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == tk) {
+                                self.last_launch = None;
+                            }
+                        } else if failed {
+                            self.launching.remove(tk);
+                            if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == tk) {
+                                self.last_launch = None;
+                            }
+                        } else {
+                            self.last_launch = Some((tk.clone(), std::time::Instant::now()));
+                        }
+                    }
+                    if stopped_dialog {
+                        self.router.clear_active();
+                    }
+                    if stopped_dialog
+                        || matches_strata
+                        || (!is_res && target_key.is_some() && !failed)
+                    {
+                        self.reset_strata_probe_state(true);
+                    }
+                    if stopped_dialog || (!is_res && target_key.is_some() && !failed) {
+                        *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
                     (msg, failed)
                 }
             };
@@ -1834,11 +1955,11 @@ impl App {
                 ctx.request_repaint_after(std::time::Duration::from_millis(400));
             }
             if job.done && job.ok && !self.engine_applied && !job.new_path.is_empty() {
-                self.engine_applied = true;
                 if job.kind == "llama" {
                     let prev = self.config.llama_path.clone();
                     self.config.llama_path = job.new_path.clone();
                     if self.save_config() {
+                        self.engine_applied = true;
                         self.llama_ver = None;
                         *self.llama_versions.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         self.sync_path_env_files();
@@ -1846,11 +1967,16 @@ impl App {
                         self.set_msg(crate::tf!("llama.cpp 已更新到 {}", job.version), false);
                     } else {
                         self.config.llama_path = prev;
+                        self.set_msg(
+                            i18n::t("新引擎已就绪，但写入 config.json 失败，请检查文件权限后重启重试"),
+                            true,
+                        );
                     }
                 } else if job.kind == "strata" {
                     let prev = self.config.strata_path.clone();
                     self.config.strata_path = job.new_path.clone();
                     if self.save_config() {
+                        self.engine_applied = true;
                         *self.strata_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         *self.strata_engines.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         *self.strata_archs_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1865,6 +1991,10 @@ impl App {
                         self.set_msg(crate::tf!("Strata 已就绪：{}", job.version), false);
                     } else {
                         self.config.strata_path = prev;
+                        self.set_msg(
+                            i18n::t("新引擎已就绪，但写入 config.json 失败，请检查文件权限后重启重试"),
+                            true,
+                        );
                     }
                 }
                 self.refresh();

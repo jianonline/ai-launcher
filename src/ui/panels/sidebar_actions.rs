@@ -404,7 +404,27 @@ impl App {
                                     }
                                 }
                                 if self.strata_monitor_pinned_key.as_deref() == Some(old_key.as_str()) {
-                                    self.strata_monitor_pinned_key = Some(new_key);
+                                    self.strata_monitor_pinned_key = Some(new_key.clone());
+                                }
+                                let mut chat_migrated = false;
+                                for sess in &mut self.chat_store.sessions {
+                                    if sess.model_key == old_key {
+                                        sess.model_key = new_key.clone();
+                                        sess.model_name = new.clone();
+                                        chat_migrated = true;
+                                    }
+                                }
+                                if chat_migrated {
+                                    let _ = self.chat_store.save();
+                                }
+                                if self.chat_ui.filter_model_key.as_deref() == Some(old_key.as_str()) {
+                                    self.chat_ui.filter_model_key = Some(new_key.clone());
+                                }
+                                if self.chat_ui.draft_model_key.as_deref() == Some(old_key.as_str()) {
+                                    self.chat_ui.draft_model_key = Some(new_key.clone());
+                                }
+                                if self.chat_ui.last_auto_model_key.as_deref() == Some(old_key.as_str()) {
+                                    self.chat_ui.last_auto_model_key = Some(new_key);
                                 }
                                 let strata_is_old = self
                                     .strata_cache

@@ -379,14 +379,16 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
         .map(|s| s.to_ascii_lowercase())
         .or_else(|| flag_value(&eff, "--thinking").map(|s| s.to_ascii_lowercase()))
         .unwrap_or_default();
+    let eff_shape = v.as_object().map(strata_cfg_effort_shape).unwrap_or("");
     p.effort = v
         .get("effort")
         .and_then(|s| s.as_str())
-        .map(crate::model_store::normalize_strata_effort_str)
+        .and_then(|s| crate::model_store::normalize_effort_for_strata_shape(s, eff_shape))
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            flag_value(&eff, "--effort")
-                .map(|s| crate::model_store::normalize_strata_effort_str(&s))
+            flag_value(&eff, "--effort").and_then(|s| {
+                crate::model_store::normalize_effort_for_strata_shape(&s, eff_shape)
+            })
         })
         .unwrap_or_default();
     Some(p)
@@ -573,6 +575,18 @@ fn strata_cfg_is_non_inkling_shape(obj: &serde_json::Map<String, serde_json::Val
     ) || ["glimmer", "dsv41", "deepseek41", "hy4", "nemochonk", "ling32"]
         .iter()
         .any(|k| exe.contains(k))
+}
+
+fn strata_cfg_effort_shape(obj: &serde_json::Map<String, serde_json::Value>) -> &'static str {
+    if strata_cfg_is_glimmer_engine(obj) {
+        "glimmer"
+    } else if strata_cfg_is_dsv41_engine(obj) {
+        "dsv41"
+    } else if strata_cfg_is_nemochonk_engine(obj) {
+        "nemochonk"
+    } else {
+        ""
+    }
 }
 
 fn incompatible_user_flags_for(
@@ -833,9 +847,13 @@ pub(crate) fn migrate_legacy_qwen4_config_value(v: &mut serde_json::Value) -> bo
         }
     }
 
-    // 6) Strata 0.2.37 起 effort 仅支持 off / low / high / xhigh，旧版 medium 归一为 high
+    // 6) Strata 0.2.37+ effort 按家族规范化（主引擎/Qwen4 仅 off/low/high/xhigh；保留 Glimmer medium、DSV41 none/medium/max、NemoChonk max）
     if let Some(ef) = obj.get("effort").and_then(|s| s.as_str()) {
-        let norm = crate::model_store::normalize_strata_effort_str(ef);
+        let norm = crate::model_store::normalize_effort_for_strata_shape(
+            ef,
+            strata_cfg_effort_shape(obj),
+        )
+        .unwrap_or_default();
         if !norm.is_empty() && norm != ef.trim() {
             obj.insert("effort".to_string(), serde_json::Value::String(norm));
             changed = true;
@@ -1182,7 +1200,11 @@ pub fn save_strata_params_to_config(
     }
     set_group(&mut groups, "--effort", None);
     clear_base(&mut base_groups, &mut base_changed, "--effort");
-    let ef = crate::model_store::normalize_strata_effort_str(&p.effort);
+    let ef = crate::model_store::normalize_effort_for_strata_shape(
+        &p.effort,
+        strata_cfg_effort_shape(obj),
+    )
+    .unwrap_or_default();
     if ef.is_empty() {
         obj.remove("effort");
     } else {
@@ -2120,7 +2142,11 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let norm_effort = crate::model_store::normalize_strata_effort_str(&extra.effort);
+    let norm_effort = crate::model_store::normalize_effort_for_strata_shape(
+        &extra.effort,
+        strata_cfg_effort_shape(obj),
+    )
+    .unwrap_or_default();
     for (key, val) in [
         ("qwen4_mtp_mode", extra.qwen4_mtp_mode.as_str()),
         ("qwen4_ple", extra.qwen4_ple.as_str()),
@@ -2203,6 +2229,42 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "--spec-min-p must be a finite number in 0..=1",
+        ));
+    }
+    let batch_trim = extra.batch.trim();
+    if !batch_trim.is_empty() && !batch_trim.parse::<u32>().is_ok_and(|n| n >= 1) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--batch must be a positive integer",
+        ));
+    }
+    let draft_cap_trim = extra.draft_cap.trim();
+    if !draft_cap_trim.is_empty() && !draft_cap_trim.parse::<u32>().is_ok_and(|n| n >= 1) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--draft-cap must be a positive integer",
+        ));
+    }
+    let pcie_frac_trim = extra.pcie_frac.trim();
+    if !pcie_frac_trim.is_empty()
+        && !pcie_frac_trim
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--pcie-frac must be a finite number in 0..=1",
+        ));
+    }
+    let draft_conf_trim = extra.draft_conf.trim();
+    if !draft_conf_trim.is_empty()
+        && !draft_conf_trim
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--draft-conf must be a finite number in 0..=1",
         ));
     }
     let had_top_ngram = obj.contains_key("ngram") || obj.contains_key("qwen4_ngram");
@@ -2549,10 +2611,7 @@ pub fn convert_script_to_strata_config(
         .unwrap_or_else(|_| cfg_json.to_path_buf())
         .display()
         .to_string();
-    let abs_json = abs_json
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&abs_json)
-        .to_string();
+    let abs_json = crate::script::strip_win_extended_prefix(&abs_json);
     let existing_note = read_meta(&sc.path, "@note").unwrap_or_else(|| {
         let fname = cfg_json
             .file_name()
@@ -2609,7 +2668,7 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
     let canonical_str = |p: &Path| -> String {
         let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let s = abs.display().to_string();
-        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        crate::script::strip_win_extended_prefix(&s)
     };
     let resolve_if_relative = |raw: &str, require_exists: bool| -> Option<String> {
         let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
@@ -3602,10 +3661,7 @@ pub fn import_strata_json_config(
         .unwrap_or_else(|_| src.to_path_buf())
         .display()
         .to_string();
-    let abs_json = abs_json
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&abs_json)
-        .to_string();
+    let abs_json = crate::script::strip_win_extended_prefix(&abs_json);
     let json_fname = src
         .file_name()
         .and_then(|n| n.to_str())
@@ -3735,7 +3791,7 @@ pub fn model_params_to_strata_params(p: &crate::model_store::ModelParams) -> Str
         draft_vocab: p.draft_vocab.trim().to_string(),
         mtp: {
             let v = p.mtp.trim().to_ascii_lowercase();
-            if matches!(v.as_str(), "on" | "off") {
+            if matches!(v.as_str(), "on" | "off" | "auto") {
                 v
             } else {
                 String::new()
@@ -3757,7 +3813,7 @@ pub fn model_params_to_strata_params(p: &crate::model_store::ModelParams) -> Str
         qwen4_route: String::new(),
         ram_keep_gib: p.ram_keep_gib.trim().to_string(),
         thinking: p.reasoning.trim().to_ascii_lowercase(),
-        effort: crate::model_store::normalize_strata_effort_str(&p.reasoning_effort),
+        effort: super::normalize_strata_effort_union(&p.reasoning_effort),
     }
 }
 
@@ -3770,6 +3826,11 @@ pub fn apply_strata_config_to_model(
     let Some(sp) = load_strata_params_from_config(cfg_path) else {
         return false;
     };
+    let eff_shape = std::fs::read_to_string(cfg_path)
+        .ok()
+        .and_then(|raw| parse_json_str(&raw).ok())
+        .and_then(|v| v.as_object().map(strata_cfg_effort_shape))
+        .unwrap_or("");
     params.ctx = sp.context;
     params.parallel = sp.parallel;
     params.kv = sp.kv;
@@ -3777,7 +3838,7 @@ pub fn apply_strata_config_to_model(
     params.draft = sp.draft;
     params.draft_vocab = sp.draft_vocab;
     let mtp_v = sp.mtp.trim().to_ascii_lowercase();
-    params.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+    params.mtp = if matches!(mtp_v.as_str(), "on" | "off" | "auto") {
         mtp_v
     } else {
         String::new()
@@ -3797,7 +3858,9 @@ pub fn apply_strata_config_to_model(
     params.qwen4_route.clear();
     params.ram_keep_gib = sp.ram_keep_gib;
     params.reasoning = sp.thinking.trim().to_ascii_lowercase();
-    params.reasoning_effort = crate::model_store::normalize_strata_effort_str(&sp.effort);
+    params.reasoning_effort =
+        crate::model_store::normalize_effort_for_strata_shape(&sp.effort, eff_shape)
+            .unwrap_or_default();
     if let Some(ex) = load_strata_extra_from_config(cfg_path) {
         if !ex.ple_gguf.trim().is_empty() {
             params.ple_gguf = ex.ple_gguf.trim().to_string();
@@ -3807,7 +3870,7 @@ pub fn apply_strata_config_to_model(
         }
         if params.mtp.trim().is_empty() {
             let mmode = ex.qwen4_mtp_mode.trim().to_ascii_lowercase();
-            if matches!(mmode.as_str(), "off" | "on") {
+            if matches!(mmode.as_str(), "off" | "on" | "auto") {
                 params.mtp = mmode;
             }
         }
@@ -3815,7 +3878,8 @@ pub fn apply_strata_config_to_model(
         if matches!(th.as_str(), "on" | "off") {
             params.reasoning = th;
         }
-        let ef = crate::model_store::normalize_strata_effort_str(&ex.effort);
+        let ef = crate::model_store::normalize_effort_for_strata_shape(&ex.effort, eff_shape)
+            .unwrap_or_default();
         if !ef.is_empty() {
             params.reasoning_effort = ef;
         }
@@ -4280,6 +4344,55 @@ mod strata_034_migration_tests {
         let user = json_arg_list(saved.get("user_args"));
         assert_eq!(flag_value(&user, "--spec").as_deref(), Some("4"));
         assert_eq!(flag_value(&user, "--spec-min-p").as_deref(), Some("0.05"));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_save_strata_extra_rejects_invalid_batch_draft_and_pcie() {
+        let td = tmp_dir("strata_extra_val2");
+        let cfg = td.join("strata-val2.json");
+        let orig = r#"{"args":["--model","m.strata"],"user_args":[]}"#;
+        std::fs::write(&cfg, orig).unwrap();
+
+        for (batch, draft_cap, pcie_frac, draft_conf) in [
+            ("0", "", "", ""),
+            ("-1", "", "", ""),
+            ("abc", "", "", ""),
+            ("", "0", "", ""),
+            ("", "xyz", "", ""),
+            ("", "", "-0.1", ""),
+            ("", "", "1.2", ""),
+            ("", "", "NaN", ""),
+            ("", "", "inf", ""),
+            ("", "", "", "-0.01"),
+            ("", "", "", "1.5"),
+            ("", "", "", "bad"),
+        ] {
+            let extra = StrataConfigExtra {
+                batch: batch.into(),
+                draft_cap: draft_cap.into(),
+                pcie_frac: pcie_frac.into(),
+                draft_conf: draft_conf.into(),
+                ..Default::default()
+            };
+            let err = save_strata_extra_to_config(&cfg, &extra).expect_err("应拒绝非法值");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let ok_extra = StrataConfigExtra {
+            batch: "4".into(),
+            draft_cap: "8".into(),
+            pcie_frac: "0.5".into(),
+            draft_conf: "0.45".into(),
+            ..Default::default()
+        };
+        save_strata_extra_to_config(&cfg, &ok_extra).expect("合法值应写入成功");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let user = json_arg_list(saved.get("user_args"));
+        assert_eq!(flag_value(&user, "--batch").as_deref(), Some("4"));
+        assert_eq!(flag_value(&user, "--draft-cap").as_deref(), Some("8"));
+        assert_eq!(flag_value(&user, "--pcie-frac").as_deref(), Some("0.5"));
+        assert_eq!(flag_value(&user, "--draft-conf").as_deref(), Some("0.45"));
         let _ = std::fs::remove_dir_all(&td);
     }
 }

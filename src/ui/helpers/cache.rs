@@ -3,39 +3,57 @@
 use crate::*;
 use super::vram::*;
 
-/// 共享有界后台缓存工作池（固定 3 条工作线程），避免进入模型库时为几十上百个模型瞬间派生上百条 OS 线程导致卡顿与扫盘风暴。
-pub(crate) fn enqueue_cache_job(job: impl FnOnce() + Send + 'static) {
-    use std::collections::VecDeque;
-    use std::sync::{Condvar, Mutex, OnceLock};
-    type Queue = (Mutex<VecDeque<Box<dyn FnOnce() + Send>>>, Condvar);
-    static POOL: OnceLock<&'static Queue> = OnceLock::new();
-    let pool = *POOL.get_or_init(|| {
-        let q: &'static Queue = Box::leak(Box::new((Mutex::new(VecDeque::new()), Condvar::new())));
-        for idx in 0..3 {
-            let _ = std::thread::Builder::new()
-                .name(format!("ai-launcher-cache-{}", idx))
-                .spawn(move || loop {
-                    let task = {
-                        let (lock, cv) = q;
-                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while g.is_empty() {
-                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                        }
-                        g.pop_front()
-                    };
-                    if let Some(f) = task {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+type CacheQueue = (
+    std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
+    std::sync::Condvar,
+);
+
+fn spawn_cache_pool(prefix: &'static str, threads: usize) -> &'static CacheQueue {
+    let q: &'static CacheQueue = Box::leak(Box::new((
+        std::sync::Mutex::new(std::collections::VecDeque::new()),
+        std::sync::Condvar::new(),
+    )));
+    for idx in 0..threads {
+        let _ = std::thread::Builder::new()
+            .name(format!("{}-{}", prefix, idx))
+            .spawn(move || loop {
+                let task = {
+                    let (lock, cv) = q;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while g.is_empty() {
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
-                });
-        }
-        q
-    });
+                    g.pop_front()
+                };
+                if let Some(f) = task {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+                }
+            });
+    }
+    q
+}
+
+fn push_cache_job(pool: &'static CacheQueue, job: impl FnOnce() + Send + 'static) {
     let (lock, cv) = pool;
     {
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.push_back(Box::new(job));
     }
     cv.notify_one();
+}
+
+/// 快速元数据工作池（固定 3 条线程）：仅处理单文件 stat / tail 等轻量查询，避免被慢速目录扫描饿死。
+pub(crate) fn enqueue_cache_job(job: impl FnOnce() + Send + 'static) {
+    static META_POOL: std::sync::OnceLock<&'static CacheQueue> = std::sync::OnceLock::new();
+    let pool = *META_POOL.get_or_init(|| spawn_cache_pool("ai-launcher-cache-meta", 3));
+    push_cache_job(pool, job);
+}
+
+/// 重型扫描工作池（固定 3 条线程）：处理目录扫描、GGUF 头解析、伴生/分片探测、Strata 配置探测与脚本健康检查。
+fn enqueue_heavy_cache_job(job: impl FnOnce() + Send + 'static) {
+    static SCAN_POOL: std::sync::OnceLock<&'static CacheQueue> = std::sync::OnceLock::new();
+    let pool = *SCAN_POOL.get_or_init(|| spawn_cache_pool("ai-launcher-cache-scan", 3));
+    push_cache_job(pool, job);
 }
 
 /// 合并突发缓存回填的 UI 重绘请求（约 20Hz），避免 100 次缓存完成触发 100 次连续全量重绘。
@@ -371,7 +389,7 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
             let gen = MODEL_FILE_STATUS_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(p_owned.clone()),
@@ -510,7 +528,7 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
             let gen = MODEL_FILE_STATUS_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(p_owned.clone()),
@@ -589,7 +607,7 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
             let gen = GGUF_META_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(p_owned.clone()),
@@ -668,7 +686,7 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
             let gen = MODEL_COMPANIONS_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(p_owned.clone()),
@@ -815,7 +833,7 @@ pub(crate) fn resolved_model_shards_cached(
             let dirs_owned = script::global_model_dirs();
             let key_owned = key;
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(key_owned.clone()),
@@ -900,7 +918,7 @@ pub(crate) fn matched_strata_cfg_cached(
             let sb_owned = strata_bin.trim().to_string();
             let k_owned = key;
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(k_owned.clone()),
@@ -1005,7 +1023,7 @@ pub(crate) fn strata_cfg_shape_cached(ctx: &egui::Context, cfg_path: &std::path:
             let p_owned = cfg_path.to_path_buf();
             let k_owned = key;
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(k_owned.clone()),
@@ -1065,7 +1083,7 @@ pub(crate) fn strata_cfg_legacy_q4_cached(ctx: &egui::Context, cfg_path: &std::p
             let p_owned = cfg_path.to_path_buf();
             let k_owned = key;
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(k_owned.clone()),
@@ -1126,7 +1144,7 @@ pub(crate) fn strata_cfg_companions_cached(
             let p_owned = cfg_path.to_path_buf();
             let k_owned = key.clone();
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(k_owned.clone()),
@@ -1338,7 +1356,7 @@ pub(crate) fn script_health_cached(
             let gen = SCRIPT_HEALTH_GEN.load(Ordering::Acquire);
             let key_bg = key;
             let ctx2 = ctx.clone();
-            enqueue_cache_job(move || {
+            enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: Some(key_bg.clone()),

@@ -491,7 +491,7 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
         if is_call {
             let trimmed = line.trim_end();
             // 保留行尾续行符（^ 或 \）和重定向/后台符（>> / > / 2>&1 / &），把参数插在它们前面
-            let (body, suffix) = split_cmd_trailing_suffix(trimmed);
+            let (body, suffix) = split_cmd_trailing_suffix(trimmed, looks_like_bat_script(content));
             out.push_str(body.trim_end());
             out.push(' ');
             out.push_str(extra);
@@ -509,8 +509,31 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
     out
 }
 
+/// 启发式判断脚本文本是否为 Windows 批处理（`.bat`/`.cmd`）。
+pub(super) fn looks_like_bat_script(content: &str) -> bool {
+    if content.trim_start().starts_with("#!") {
+        return false;
+    }
+    content.lines().any(|raw| {
+        let l = raw.trim_start();
+        let low = l.to_ascii_lowercase();
+        low.starts_with("@echo")
+            || low.starts_with("rem ")
+            || low.starts_with("rem\t")
+            || low == "rem"
+            || l.starts_with("::")
+            || low.starts_with("set ")
+            || low.starts_with("set\t")
+            || low.starts_with("call ")
+            || low.starts_with("if errorlevel")
+            || low.starts_with("pause")
+            || low.starts_with("chcp ")
+    }) || (cfg!(target_os = "windows") && !content.lines().any(|l| l.trim_start().starts_with('#')))
+}
+
 /// 拆分命令行尾部可能存在的重定向（`>>` / `>` / `2>&1`）、后台符（`&`）或续行符（`^` / `\`）。
-pub(super) fn split_cmd_trailing_suffix(line: &str) -> (&str, &str) {
+/// `is_bat` 为 `true` 时按 Windows cmd 语义处理：`\` 不是引号转义符。
+pub(super) fn split_cmd_trailing_suffix(line: &str, is_bat: bool) -> (&str, &str) {
     let mut in_single = false;
     let mut in_double = false;
     let bytes = line.as_bytes();
@@ -519,30 +542,29 @@ pub(super) fn split_cmd_trailing_suffix(line: &str) -> (&str, &str) {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if b == b'\'' && !in_double {
+            if is_bat {
+                in_double = !in_double;
+            } else {
+                let mut bs = 0usize;
+                let mut j = i;
+                while j > 0 && bytes[j - 1] == b'\\' {
+                    bs += 1;
+                    j -= 1;
+                }
+                if bs.is_multiple_of(2) {
+                    in_double = !in_double;
+                }
+            }
+        } else if b == b'\'' && !in_double && !is_bat {
             in_single = !in_single;
         } else if !in_single && !in_double {
-            // 识别 2>&1 / 1>&2 / &> / >> / > / && / || / | / &（命令链或后台符）
-            let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            if prev_ws
-                && (b == b'>'
-                    || b == b'|'
-                    || (b == b'&'
-                        && (i + 1 == bytes.len()
-                            || bytes.get(i + 1) == Some(&b'>')
-                            || bytes.get(i + 1) == Some(&b'&')
-                            || bytes.get(i + 1).is_some_and(|c| c.is_ascii_whitespace()))))
-            {
-                redir_pos = Some(i);
-                break;
-            }
-            if prev_ws
-                && (b == b'1' || b == b'2')
-                && i + 1 < bytes.len()
-                && bytes[i + 1] == b'>'
-            {
-                redir_pos = Some(i);
+            // 识别 2>&1 / 1>&2 / &> / >> / > / && / || / | / &（即使前面没有空白）
+            if b == b'>' || b == b'|' || b == b'&' {
+                let fd_redir = b == b'>'
+                    && i >= 1
+                    && (bytes[i - 1] == b'1' || bytes[i - 1] == b'2')
+                    && (i == 1 || bytes[i - 2].is_ascii_whitespace());
+                redir_pos = Some(if fd_redir { i - 1 } else { i });
                 break;
             }
         }
@@ -832,8 +854,9 @@ pub fn reveal_file(path: &std::path::Path) -> Result<String, String> {
         let p = path.to_string_lossy().to_string();
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = crate::proc::hidden("explorer");
-            cmd.arg(format!("/select,{}", p));
+            use std::os::windows::process::CommandExt;
+            let mut cmd = crate::proc::hidden("explorer.exe");
+            cmd.raw_arg(format!("/select,\"{}\"", p.replace('"', "")));
             crate::proc::spawn_and_reap(&mut cmd)
                 .map_err(|e| crate::tf!("打开失败：{}", e))?;
             return Ok(crate::tf!("已打开 {}", p));
@@ -951,6 +974,7 @@ pub fn make_workflow_script(
 
     let is_bat = ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd");
     let eol = if is_bat { "\r\n" } else { "\n" };
+    ensure_utf8_script(&base.path)?;
     let content = read_script_text(&base.path)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "模板脚本读不到"))?;
     let mut out = String::new();
@@ -1026,6 +1050,60 @@ mod comfy_round8_tests {
         assert_eq!(out_dedup.matches("--disable-metadata").count(), 1, "{out_dedup}");
         assert_eq!(out_dedup.matches("--supports-fp8-compute").count(), 1, "{out_dedup}");
         assert_eq!(out_dedup.matches("--mmap-torch-files").count(), 1, "{out_dedup}");
+    }
+
+    #[test]
+    fn test_split_cmd_trailing_suffix_no_ws_and_escaped_quotes() {
+        assert_eq!(
+            super::split_cmd_trailing_suffix("python main.py>out.log", false),
+            ("python main.py", ">out.log")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix("python main.py --port 8188>out.log", false),
+            ("python main.py --port 8188", ">out.log")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix("python main.py 2>&1", false),
+            ("python main.py ", "2>&1")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix("python main.py 1>out.log", false),
+            ("python main.py ", "1>out.log")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix("python main.py|tee out.log", false),
+            ("python main.py", "|tee out.log")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix("python main.py||echo fail", false),
+            ("python main.py", "||echo fail")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix("python main.py&&echo ok", false),
+            ("python main.py", "&&echo ok")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix("python main.py&echo bg", false),
+            ("python main.py", "&echo bg")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix(r#"python main.py --title "a\"b > c" >out.log"#, false),
+            (r#"python main.py --title "a\"b > c" "#, ">out.log")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix(r#"python main.py --path "a\\">out.log"#, false),
+            (r#"python main.py --path "a\\""#, ">out.log")
+        );
+        assert_eq!(
+            super::split_cmd_trailing_suffix(
+                r#"python main.py --output-directory "D:\ComfyUI\output\">out.log 2>&1"#,
+                true
+            ),
+            (
+                r#"python main.py --output-directory "D:\ComfyUI\output\""#,
+                ">out.log 2>&1"
+            )
+        );
     }
 }
 

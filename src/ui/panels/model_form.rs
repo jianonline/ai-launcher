@@ -258,14 +258,29 @@ impl App {
                     if editing_this {
                         entry.params = self.m_edit.clone();
                         let ep = script::normalize_port_token(&self.edit_port);
+                        let ep_ok = ep.is_empty()
+                            || ep.parse::<u16>().ok().is_some_and(|n| n > 0);
                         let cur_p = script::normalize_port_token(&entry.port);
                         let def_p = script::model_default_port(entry).to_string();
-                        if !cur_p.is_empty() || ep != def_p {
+                        if ep_ok && (!cur_p.is_empty() || ep != def_p) {
                             if !ep.is_empty() {
                                 entry.port = ep;
                             } else if self.edit_port.trim().is_empty() {
                                 entry.port.clear();
                             }
+                        }
+                        if self.edit_note != entry.note {
+                            entry.note = self.edit_note.clone();
+                        }
+                        let ntags = crate::ui::library::parse_tags_input(&self.edit_tags);
+                        if ntags != entry.tags {
+                            entry.tags = ntags;
+                        }
+                        let nmmproj = self.edit_mmproj.trim().to_string();
+                        if nmmproj != entry.mmproj {
+                            invalidate_file_exists_cache(&entry.mmproj);
+                            invalidate_file_exists_cache(&nmmproj);
+                            entry.mmproj = nmmproj;
                         }
                     }
                     let res = entry.switch_engine(&v);
@@ -1219,9 +1234,13 @@ impl App {
                     }
                     if sync_from_json {
                         let prev_models = self.model_store.models.clone();
+                        let mut changed_paths: Vec<(String, String)> = Vec::new();
                         let applied = if let Some(entry) =
                             self.model_store.models.iter_mut().find(|x| x.name == m.name)
                         {
+                            let old_mmproj = entry.mmproj.clone();
+                            let old_ple = entry.params.ple_gguf.clone();
+                            let old_ngram = entry.params.ngram.clone();
                             if script::apply_strata_config_to_model(
                                 &cfg_path,
                                 &mut entry.params,
@@ -1229,6 +1248,15 @@ impl App {
                             ) {
                                 if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
                                     entry.sync_active_profile();
+                                }
+                                for (old, new) in [
+                                    (old_mmproj, entry.mmproj.clone()),
+                                    (old_ple, entry.params.ple_gguf.clone()),
+                                    (old_ngram, entry.params.ngram.clone()),
+                                ] {
+                                    if old != new {
+                                        changed_paths.push((old, new));
+                                    }
                                 }
                                 self.m_edit = entry.params.clone();
                                 self.edit_mmproj = entry.mmproj.clone();
@@ -1241,6 +1269,10 @@ impl App {
                         };
                         if applied {
                             if self.save_models() {
+                                for (old, new) in changed_paths {
+                                    invalidate_file_exists_cache(&old);
+                                    invalidate_file_exists_cache(&new);
+                                }
                                 saved_in_frame = true;
                                 self.sync_router();
                                 invalidate_matched_strata_cfg_cache();
@@ -1299,6 +1331,7 @@ impl App {
                 pparams.shard = self.m_edit.shard.clone();
                 pparams.ple_gguf = self.m_edit.ple_gguf.clone();
                 pparams.ngram = self.m_edit.ngram.clone();
+                pparams.cache_disk = self.m_edit.cache_disk.clone();
                 pparams.api_key = self.m_edit.api_key.clone();
                 pparams.no_api_key = self.m_edit.no_api_key;
                 self.m_edit = pparams;
@@ -1575,6 +1608,7 @@ impl App {
                         cache_id: format!("m:{}", m.name),
                         preset: script::strata_model_preset(m),
                         no_api_key: m.params.no_api_key,
+                        api_key: m.params.api_key.clone(),
                     })
                 } else {
                     None

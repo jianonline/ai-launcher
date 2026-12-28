@@ -432,10 +432,17 @@ fn detect_family_in_text(text_low: &str) -> Option<String> {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
         .collect();
     for &(pat, canon) in FAMILIES {
-        if let Some(pos) = squashed.find(pat) {
+        let mut search_from = 0usize;
+        while let Some(rel) = squashed[search_from..].find(pat) {
+            let pos = search_from + rel;
             if matches_with_boundary(&squashed[pos..], pat) {
                 return Some(canon.to_string());
             }
+            let step = squashed[pos..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            search_from = pos + step;
         }
     }
     None
@@ -1278,6 +1285,15 @@ fn match_reusable_shard_candidates(
 
         if f.fname_low == expected_low {
             if !has_identity_conflict {
+                let positive_id_match = (model_id.family.is_some()
+                    && model_id.family == f.identity.family)
+                    || (model_id.size_tag.is_some()
+                        && model_id.size_tag == f.identity.size_tag);
+                if !positive_id_match
+                    && cross_folder_match_score(model_id, &f.identity).is_none()
+                {
+                    continue;
+                }
                 let quant_mismatch = match (&model_id.quant_tag, &f.identity.quant_tag) {
                     (Some(mq), Some(cq)) if mq != cq => {
                         let is_ram = is_ram_table_companion_path(&f.path_str);
@@ -1388,6 +1404,9 @@ pub fn resolve_model_shards(
     for i in 1..=total {
         let expected_filename = expected_gguf_shard_filename(&prefix, i, total, width, &of_sep, &ext);
         let local_path = model_dir.join(&expected_filename);
+        let unpadded_filename = format!("{}-{}{}{}{}", prefix, i, of_sep, total, ext);
+        let unpadded_path = (width > 1 && unpadded_filename != expected_filename)
+            .then(|| model_dir.join(&unpadded_filename));
         if i == 1 {
             let exists = if norm_path_cmp(&local_path.to_string_lossy()) == norm_path_cmp(mp_trim) {
                 p.is_file()
@@ -1402,6 +1421,22 @@ pub fn resolve_model_shards(
                     expected_filename,
                     source: ShardSource::Local,
                     path: Some(local_path.display().to_string()),
+                    candidates: Vec::new(),
+                });
+            } else if let Some(up) = unpadded_path.as_ref().filter(|up| {
+                if norm_path_cmp(&up.to_string_lossy()) == norm_path_cmp(mp_trim) {
+                    p.is_file()
+                } else {
+                    up.is_file()
+                }
+            }) {
+                present += 1;
+                shards.push(ResolvedShard {
+                    index: 1,
+                    total,
+                    expected_filename: unpadded_filename,
+                    source: ShardSource::Local,
+                    path: Some(up.display().to_string()),
                     candidates: Vec::new(),
                 });
             } else {
@@ -1464,6 +1499,19 @@ pub fn resolve_model_shards(
                 expected_filename,
                 source: ShardSource::Local,
                 path: Some(local_path.display().to_string()),
+                candidates,
+            });
+            continue;
+        }
+
+        if let Some(up) = unpadded_path.as_ref().filter(|up| up.is_file()) {
+            present += 1;
+            shards.push(ResolvedShard {
+                index: i,
+                total,
+                expected_filename: unpadded_filename,
+                source: ShardSource::Local,
+                path: Some(up.display().to_string()),
                 candidates,
             });
             continue;
@@ -1666,5 +1714,45 @@ mod tests {
         let found = find_all_mmproj_in_dirs(&model.display().to_string(), &[]);
         assert!(found.is_empty(), "8B 模型不应误绑父目录的 32B mmproj: {found:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_model_shards_unpadded_width_gt_1() {
+        let dir = std::env::temp_dir().join(format!(
+            "ailauncher_unpadded_shards_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = dir.join("Model-1-of-10.gguf");
+        let s2 = dir.join("Model-2-of-10.gguf");
+        let s10 = dir.join("Model-10-of-10.gguf");
+        std::fs::write(&s1, b"1").unwrap();
+        std::fs::write(&s2, b"2").unwrap();
+        std::fs::write(&s10, b"10").unwrap();
+
+        invalidate_companion_dir_snapshot();
+        let sum = resolve_model_shards(&s1.display().to_string(), &BTreeMap::new(), "", &[])
+            .expect("shard summary");
+        assert_eq!(sum.total, 10);
+        assert_eq!(sum.shards[0].source, ShardSource::Local);
+        assert_eq!(sum.shards[1].source, ShardSource::Local);
+        assert_eq!(sum.shards[9].source, ShardSource::Local);
+        assert!(!sum.missing.contains(&1));
+        assert!(!sum.missing.contains(&2));
+        assert!(!sum.missing.contains(&10));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detect_family_in_text_checks_subsequent_occurrences() {
+        assert_eq!(
+            detect_family_in_text("myqwen35bmyqwen3").as_deref(),
+            Some("qwen3")
+        );
     }
 }

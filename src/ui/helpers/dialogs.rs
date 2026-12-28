@@ -255,29 +255,33 @@ pub(crate) fn pick_dflash_file() -> Option<std::path::PathBuf> {
         let (prog, args): (&str, Vec<String>) = if kdialog_available() {
             (
                 "kdialog",
-                vec![
-                    "--getopenfilename".into(),
-                    ".".into(),
-                    "*.df2p *.pack *.strata *.gguf|DFlash2".into(),
-                ],
+                kdialog_open_file_args("*.df2p *.pack *.strata *.gguf"),
             )
         } else {
             (
                 "zenity",
-                vec![
-                    "--file-selection".into(),
-                    "--title=Select DFlash2 pack".into(),
-                    "--file-filter=DFlash2 | *.df2p *.pack *.strata *.gguf".into(),
-                ],
+                zenity_open_file_args(
+                    i18n::t("DFlash2 权重包 | *.df2p *.pack *.strata *.gguf"),
+                    i18n::t("所有文件"),
+                ),
             )
         };
-        let out = std::process::Command::new(prog).args(&args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let p = std::path::PathBuf::from(s);
-        if p.is_file() { Some(p) } else { None }
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
     }
 }
 

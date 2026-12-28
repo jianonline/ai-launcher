@@ -16,7 +16,34 @@ pub fn is_macos_translocated(exe: &Path) -> bool {
     exe.to_string_lossy().contains("/AppTranslocation/")
 }
 
-/// 新 exe 的下载临时路径（每个版本一个，重复下载覆盖；清理非法路径字符防遍历）。
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Ok(m) = std::fs::symlink_metadata(dir) {
+        if m.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to use symlink temp directory",
+            ));
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("拒绝操作符号链接路径: {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 新 exe 的下载临时路径（位于私有用户目录，每个版本一个，重复下载覆盖；清理非法路径字符防遍历）。
 pub fn temp_update_exe(version: &str) -> PathBuf {
     let safe_ver: String = version
         .trim()
@@ -46,7 +73,15 @@ pub fn temp_update_exe(version: &str) -> PathBuf {
     } else {
         format!("ai-launcher-update-{safe_ver}.{ext}")
     };
-    std::env::temp_dir().join(name)
+    let primary = crate::engine::appdata_dir().join("tmp");
+    let dir = if ensure_private_dir(&primary).is_ok() {
+        primary
+    } else {
+        let fallback = std::env::temp_dir().join("ai-launcher-tmp");
+        let _ = ensure_private_dir(&fallback);
+        fallback
+    };
+    dir.join(name)
 }
 
 /// 检查二进制头魔数，防止网络网关/代理返回 200 HTML 错误页覆盖程序。
@@ -235,6 +270,8 @@ pub fn download_asset(
     let mut part_os = dest.as_os_str().to_os_string();
     part_os.push(".part");
     let part = PathBuf::from(part_os);
+    reject_symlink(dest)?;
+    reject_symlink(&part)?;
     let trimmed_digest = expected_digest.map(str::trim).filter(|s| !s.is_empty());
     let has_digest = trimmed_digest.is_some();
     let is_valid_cached = |p: &Path, want_sz: Option<u64>| -> bool {
@@ -308,20 +345,18 @@ pub fn download_asset(
         let proxy_clean: Option<String> = proxy
             .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
             .map(|s| s.trim().to_string())
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.chars().any(char::is_whitespace)
-                    && s.split_once("://").is_none_or(|(_, rest)| {
-                        !rest.is_empty() && !rest.starts_with('/')
-                    })
-            });
+            .filter(|s| crate::config::is_valid_proxy_url(s));
         for _attempt in 0..3u32 {
+            reject_symlink(dest)?;
+            reject_symlink(&part)?;
             let _ = discard_corrupt_part_magic(&part);
             let mut cmd = hidden(sys_tool("curl"));
             cmd.args(build_curl_download_args(&part, url, !disable_resume));
             if let Some(ref p) = proxy_clean {
                 cmd.env_remove("ALL_PROXY")
                     .env_remove("all_proxy")
+                    .env_remove("NO_PROXY")
+                    .env_remove("no_proxy")
                     .env("HTTPS_PROXY", p)
                     .env("https_proxy", p)
                     .env("HTTP_PROXY", p)
@@ -329,6 +364,8 @@ pub fn download_asset(
             } else {
                 cmd.env_remove("ALL_PROXY")
                     .env_remove("all_proxy")
+                    .env_remove("NO_PROXY")
+                    .env_remove("no_proxy")
                     .env_remove("HTTPS_PROXY")
                     .env_remove("https_proxy")
                     .env_remove("HTTP_PROXY")
@@ -379,6 +416,8 @@ pub fn download_asset(
                         continue;
                     }
                 }
+                reject_symlink(&part)?;
+                reject_symlink(dest)?;
                 if dest.exists() {
                     let _ = std::fs::remove_file(dest);
                 }
@@ -522,6 +561,15 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
     let exe_q = exe_s.replace('\'', "'\\''");
 
     if tmp_s.to_ascii_lowercase().ends_with(".zip") {
+        let zip_check = "zip_safe() { \
+            if command -v python3 >/dev/null 2>&1; then \
+              python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); bad=any((not i.filename) or i.filename.startswith((\"/\",\"\\\\\")) or (len(i.filename)>=2 and i.filename[1]==\":\" and i.filename[0].isalpha()) or (\"..\" in i.filename.replace(\"\\\\\",\"/\").split(\"/\")) or (((i.external_attr>>16)&0o170000)==0o120000) for i in z.infolist()); sys.exit(1 if bad else 0)' \"$1\" 2>/dev/null; \
+            elif command -v unzip >/dev/null 2>&1; then \
+              ! unzip -Z -1 \"$1\" 2>/dev/null | grep -qE '^(/|\\\\|[A-Za-z]:)|(^|[/\\\\])\\.\\.([/\\\\]|$)'; \
+            else \
+              return 1; \
+            fi; \
+          }; ";
         if let Some(app_bundle) = crate::engine::macos_app_bundle_root(Path::new(exe_s)) {
             let app_q = app_bundle.to_string_lossy().replace('\'', "'\\''");
             let log_q = crate::engine::appdata_dir()
@@ -535,8 +583,9 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                  printf -- '--- update start %s pid=%s app=%s ---\\n' \"$(date)\" '{pid}' '{app}'; \
                  w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
                  sleep 0.4; \
+                 {zip_check}\
                  stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
-                 if [ -n \"$stage\" ] && [ -d \"$stage\" ] && (ditto -x -k '{tmp}' \"$stage\" || unzip -qo '{tmp}' -d \"$stage\"); then \
+                 if [ -n \"$stage\" ] && [ -d \"$stage\" ] && zip_safe '{tmp}' && (ditto -x -k '{tmp}' \"$stage\" || unzip -qo '{tmp}' -d \"$stage\"); then \
                    newapp=\"\"; \
                    for c in \"$stage\"/*.app \"$stage\"/*/*.app; do \
                      case \"$c\" in *\"__MACOSX\"*) continue ;; esac; \
@@ -546,6 +595,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                      chmod 755 \"$newapp/Contents/MacOS/ai-launcher\" 2>/dev/null || true; \
                      xattr -dr com.apple.quarantine \"$newapp\" 2>/dev/null || true; \
                      bak='{app}.old'; \
+                     bak_dir=\"\"; \
                      replaced=0; \
                      elevated=0; \
                      rm -rf \"$bak\" 2>/dev/null || true; \
@@ -559,11 +609,18 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                      else \
                        echo \"direct replace failed, requesting macOS administrator privileges\"; \
                        bak_dir=\"$(mktemp -d /tmp/ai-launcher-old.XXXXXX)\"; \
-                       bak=\"$bak_dir/old.app\"; \
-                       uid=\"$(id -u)\"; gid=\"$(id -g)\"; \
-                       if osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'set p_new to quoted form of (item 3 of argv)' -e 'set p_own to quoted form of (item 4 of argv)' -e 'do shell script (\"rm -rf \" & p_bak & \" && mv -f \" & p_app & \" \" & p_bak & \" && if mv -f \" & p_new & \" \" & p_app & \" 2>/dev/null || ditto \" & p_new & \" \" & p_app & \"; then xattr -dr com.apple.quarantine \" & p_app & \" 2>/dev/null || true; chown -R \" & p_own & \" \" & p_bak & \" 2>/dev/null || true; else rm -rf \" & p_app & \" 2>/dev/null || true; (mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || ditto \" & p_bak & \" \" & p_app & \" 2>/dev/null || true); exit 1; fi\") with administrator privileges' -e 'end run' \"$bak\" '{app}' \"$newapp\" \"$uid:$gid\"; then \
-                         replaced=1; \
-                         elevated=1; \
+                       if [ -n \"$bak_dir\" ] && [ -d \"$bak_dir\" ]; then \
+                         bak=\"$bak_dir/old.app\"; \
+                         uid=\"$(id -u)\"; gid=\"$(id -g)\"; \
+                         if osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'set p_new to quoted form of (item 3 of argv)' -e 'set p_own to quoted form of (item 4 of argv)' -e 'do shell script (\"rm -rf \" & p_bak & \" && mv -f \" & p_app & \" \" & p_bak & \" && if mv -f \" & p_new & \" \" & p_app & \" 2>/dev/null || ditto \" & p_new & \" \" & p_app & \"; then xattr -dr com.apple.quarantine \" & p_app & \" 2>/dev/null || true; chown -R \" & p_own & \" \" & p_bak & \" 2>/dev/null || true; else rm -rf \" & p_app & \" 2>/dev/null || true; (mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || ditto \" & p_bak & \" \" & p_app & \" 2>/dev/null || true); exit 1; fi\") with administrator privileges' -e 'end run' \"$bak\" '{app}' \"$newapp\" \"$uid:$gid\"; then \
+                           replaced=1; \
+                           elevated=1; \
+                         else \
+                           rm -rf \"$bak_dir\" 2>/dev/null || true; \
+                           bak_dir=\"\"; \
+                         fi; \
+                       else \
+                         echo \"failed to create temp backup directory\"; \
                        fi; \
                      fi; \
                      if [ \"$replaced\" = \"1\" ]; then \
@@ -571,21 +628,30 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                        touch '{app}' 2>/dev/null || true; \
                        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f '{app}' 2>/dev/null || true; \
                        if open -n '{app}'; then \
-                         rm -rf \"$bak\" 2>/dev/null || true; \
+                         if [ -n \"$bak_dir\" ]; then rm -rf \"$bak_dir\" 2>/dev/null || true; else rm -rf \"$bak\" 2>/dev/null || true; fi; \
                          echo \"update ok\"; \
                        else \
                          echo \"open new app failed, rolling back\"; \
                          if [ \"$elevated\" = \"1\" ]; then \
-                           osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'do shell script (\"rm -rf \" & p_app & \" && (mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || ditto \" & p_bak & \" \" & p_app & \")\") with administrator privileges' -e 'end run' \"$bak\" '{app}' 2>/dev/null || true; \
+                           if osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'do shell script (\"rm -rf \" & p_app & \" && (mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || ditto \" & p_bak & \" \" & p_app & \")\") with administrator privileges' -e 'end run' \"$bak\" '{app}'; then \
+                             if [ -n \"$bak_dir\" ]; then rm -rf \"$bak_dir\" 2>/dev/null || true; fi; \
+                           else \
+                             echo \"rollback failed or canceled; backup preserved at $bak_dir\"; \
+                           fi; \
                          else \
                            rm -rf '{app}' 2>/dev/null || true; \
-                           mv -f \"$bak\" '{app}' 2>/dev/null || true; \
+                           if mv -f \"$bak\" '{app}' 2>/dev/null; then \
+                             if [ -n \"$bak_dir\" ]; then rm -rf \"$bak_dir\" 2>/dev/null || true; fi; \
+                           else \
+                             echo \"rollback failed; backup preserved at $bak\"; \
+                           fi; \
                          fi; \
                          open -n '{app}' || true; \
                        fi; \
                      else \
                        echo \"replace failed, reopening existing app\"; \
                        rm -f '{tmp}'; rm -rf \"$stage\"; \
+                       if [ -n \"$bak_dir\" ]; then rm -rf \"$bak_dir\" 2>/dev/null || true; fi; \
                        open -n '{app}' || true; \
                      fi; \
                    else \
@@ -608,9 +674,10 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
         // 裸二进制从 macOS .zip 中提取内部可执行文件替换
         return format!(
             "trap '' HUP; w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
+             {zip_check}\
              stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
              bak='{exe}.old'; rm -f \"$bak\"; \
-             if [ -n \"$stage\" ] && [ -d \"$stage\" ] && (ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null); then \
+             if [ -n \"$stage\" ] && [ -d \"$stage\" ] && zip_safe '{tmp}' && (ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null); then \
                newbin=\"$(find \"$stage\" -maxdepth 5 -not -path '*/__MACOSX/*' -path '*/Contents/MacOS/ai-launcher' -type f | head -n 1)\"; \
                if [ -n \"$newbin\" ] && cp -f \"$newbin\" '{exe}.new' && chmod +x '{exe}.new'; then \
                  xattr -d com.apple.quarantine '{exe}.new' 2>/dev/null || true; \

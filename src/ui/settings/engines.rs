@@ -1255,7 +1255,7 @@ impl App {
                             let del_disabled = busy
                                 || eng_mut_busy
                                 || self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst)
-                                || (active && llama_running_now);
+                                || llama_running_now;
                             let resp = ui
                                 .add_enabled_ui(!del_disabled, |ui| {
                                     if confirming {
@@ -1279,7 +1279,7 @@ impl App {
                                 })
                                 .inner
                                 .on_hover_text(ver.path.display().to_string())
-                                .on_disabled_hover_text(if active && llama_running_now {
+                                .on_disabled_hover_text(if llama_running_now {
                                     i18n::t("当前有 llama.cpp 模型正在运行，请先停止后再删除")
                                 } else {
                                     i18n::t("当前有引擎更新、调优或后台任务进行中，请稍候")

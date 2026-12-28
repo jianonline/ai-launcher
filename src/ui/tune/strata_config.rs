@@ -108,11 +108,17 @@ impl App {
                                 i18n::t("显存预留 (vram_reserve_mib)"),
                                 i18n::t("为系统桌面与其它程序预留的显存容量（MiB，如 1024），避免显存吃满卡顿"),
                                 |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.vram_reserve_mib)
-                                            .desired_width(120.0)
-                                            .hint_text("1024"),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.vram_reserve_mib)
+                                                .desired_width(120.0)
+                                                .hint_text("1024"),
+                                        );
+                                        let s = self.strata_extra_cfg.vram_reserve_mib.trim();
+                                        if !s.is_empty() && s.parse::<u64>().is_err() {
+                                            ui.colored_label(err_col, i18n::t("需为非负整数"));
+                                        }
+                                    });
                                 },
                             );
 
@@ -430,11 +436,21 @@ impl App {
                                 i18n::t("PCIe 专家搬运占比 (--pcie-frac)"),
                                 i18n::t("显存未命中专家经 PCIe 实时搬运到 GPU 计算的比例上限（如 0.5 或 1）"),
                                 |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.pcie_frac)
-                                            .desired_width(120.0)
-                                            .hint_text("0.5"),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.pcie_frac)
+                                                .desired_width(120.0)
+                                                .hint_text("0.5"),
+                                        );
+                                        let s = self.strata_extra_cfg.pcie_frac.trim();
+                                        if !s.is_empty()
+                                            && !s
+                                                .parse::<f64>()
+                                                .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+                                        {
+                                            ui.colored_label(err_col, i18n::t("需为 0~1 小数"));
+                                        }
+                                    });
                                 },
                             );
 
@@ -450,6 +466,10 @@ impl App {
                                                 .desired_width(120.0)
                                                 .hint_text(i18n::t("自动（如 2~8）")),
                                         );
+                                        let s = self.strata_extra_cfg.batch.trim();
+                                        if !s.is_empty() && !s.parse::<u32>().is_ok_and(|n| n >= 1) {
+                                            ui.colored_label(err_col, i18n::t("需为正整数"));
+                                        }
                                         ui.checkbox(
                                             &mut self.strata_extra_cfg.kv_grow,
                                             i18n::t("按需增长 KV 显存 (--kv-grow)"),
@@ -544,12 +564,24 @@ impl App {
                                                 .desired_width(80.0)
                                                 .hint_text("0.45"),
                                         );
+                                        let dc_s = self.strata_extra_cfg.draft_conf.trim();
+                                        if !dc_s.is_empty()
+                                            && !dc_s
+                                                .parse::<f64>()
+                                                .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+                                        {
+                                            ui.colored_label(err_col, i18n::t("需为 0~1 小数"));
+                                        }
                                         ui.label(egui::RichText::new("--draft-cap").weak().size(11.0));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_cap)
                                                 .desired_width(70.0)
                                                 .hint_text("8"),
                                         );
+                                        let cap_s = self.strata_extra_cfg.draft_cap.trim();
+                                        if !cap_s.is_empty() && !cap_s.parse::<u32>().is_ok_and(|n| n >= 1) {
+                                            ui.colored_label(err_col, i18n::t("需为正整数"));
+                                        }
                                     });
                                 },
                             );
@@ -884,10 +916,13 @@ impl App {
                         }
                     }
                     if filled > 0 {
-                        match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
+                        let mut to_save = self.strata_extra_cfg.clone();
+                        let skipped =
+                            sanitize_strata_extra_for_save(&mut to_save, &self.strata_extra_saved);
+                        match script::save_strata_extra_to_config(&cfg_path, &to_save) {
                             Ok(_) => {
-                                invalidate_extra_paths(&self.strata_extra_saved, &self.strata_extra_cfg);
-                                self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                invalidate_extra_paths(&self.strata_extra_saved, &to_save);
+                                self.strata_extra_saved = to_save;
                                 self.sync_strata_env_params_from_config(&cfg_path, salt_key);
                                 invalidate_strata_cfg_companions_cache(&cfg_path);
                                 invalidate_matched_strata_cfg_cache();
@@ -895,10 +930,21 @@ impl App {
                                 if let Some(sp) = script_path_for_health {
                                     invalidate_script_health_cache(sp);
                                 }
-                                self.set_msg(
-                                    crate::tf!("已自动补全并保存 {} 项伴随文件", filled),
-                                    false,
-                                );
+                                if skipped.is_empty() {
+                                    self.set_msg(
+                                        crate::tf!("已自动补全并保存 {} 项伴随文件", filled),
+                                        false,
+                                    );
+                                } else {
+                                    self.set_msg(
+                                        crate::tf!(
+                                            "已自动补全并保存 {} 项伴随文件（跳过非法字段：{}）",
+                                            filled,
+                                            skipped.join("、")
+                                        ),
+                                        false,
+                                    );
+                                }
                             }
                             Err(e) => {
                                 self.strata_extra_cfg = self.strata_extra_saved.clone();
@@ -935,25 +981,8 @@ impl App {
                 && self.strata_extra_cfg != self.strata_extra_saved
                 && self.autosave_ready(ui.ctx())
             {
-                let spec_s = self.strata_extra_cfg.spec.trim();
-                let spec_ok = spec_s.is_empty() || spec_s.parse::<u32>().is_ok_and(|n| n > 0);
-                let minp_s = self.strata_extra_cfg.spec_min_p.trim();
-                let minp_ok = minp_s.is_empty()
-                    || minp_s
-                        .parse::<f64>()
-                        .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
-                let mtp_s = self.strata_extra_cfg.qwen4_mtp_spec.trim();
-                let mtp_ok = mtp_s.is_empty() || mtp_s.parse::<u32>().is_ok_and(|n| n > 0);
                 let mut to_save = self.strata_extra_cfg.clone();
-                if !spec_ok {
-                    to_save.spec = self.strata_extra_saved.spec.clone();
-                }
-                if !minp_ok {
-                    to_save.spec_min_p = self.strata_extra_saved.spec_min_p.clone();
-                }
-                if !mtp_ok {
-                    to_save.qwen4_mtp_spec = self.strata_extra_saved.qwen4_mtp_spec.clone();
-                }
+                let _ = sanitize_strata_extra_for_save(&mut to_save, &self.strata_extra_saved);
                 if to_save != self.strata_extra_saved {
                     match script::save_strata_extra_to_config(&cfg_path, &to_save) {
                         Ok(_) => {
@@ -979,9 +1008,10 @@ impl App {
         let Some(reloaded) = script::load_strata_params_from_config(cfg_path) else {
             return;
         };
-        // Strata 0.2.34：路由字段已退役，只同步仍有效的 RAM 预留、投机模式与思考/推理强度；旧 qwen4_route 残留一律清空
+        // Strata 0.2.34：路由字段已退役，只同步仍有效的并发槽、RAM 预留、投机模式与思考/推理强度；旧 qwen4_route 残留一律清空
         if let Some(ref mut sp) = self.strata_params {
             sp.qwen4_route.clear();
+            sp.parallel = reloaded.parallel.clone();
             sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
             sp.drafting = reloaded.drafting.clone();
             sp.thinking = reloaded.thinking.clone();
@@ -989,12 +1019,14 @@ impl App {
         }
         if let Some(ref mut sp) = self.strata_params_saved {
             sp.qwen4_route.clear();
+            sp.parallel = reloaded.parallel.clone();
             sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
             sp.drafting = reloaded.drafting.clone();
             sp.thinking = reloaded.thinking.clone();
             sp.effort = reloaded.effort.clone();
         }
         if let Some(mname) = salt_key.strip_prefix("m_") {
+            let reloaded_extra = script::load_strata_extra_from_config(cfg_path);
             let mkey = format!("m:{}", mname);
             let prefix = format!("{}|", mkey);
             if self
@@ -1003,10 +1035,25 @@ impl App {
                 .is_some_and(|k| k == mkey || k.starts_with(&prefix))
             {
                 self.m_edit.qwen4_route.clear();
+                self.m_edit.parallel = reloaded.parallel.clone();
                 self.m_edit.ram_keep_gib = reloaded.ram_keep_gib.clone();
                 self.m_edit.drafting = reloaded.drafting.clone();
                 self.m_edit.reasoning = reloaded.thinking.clone();
                 self.m_edit.reasoning_effort = reloaded.effort.clone();
+                if let Some(ref ex) = reloaded_extra {
+                    let new_ple = ex.ple_gguf.trim();
+                    let new_ng = ex.ngram.trim();
+                    if self.m_edit.ple_gguf.trim() != new_ple {
+                        invalidate_file_exists_cache(&self.m_edit.ple_gguf);
+                        invalidate_file_exists_cache(new_ple);
+                        self.m_edit.ple_gguf = new_ple.to_string();
+                    }
+                    if self.m_edit.ngram.trim() != new_ng {
+                        invalidate_file_exists_cache(&self.m_edit.ngram);
+                        invalidate_file_exists_cache(new_ng);
+                        self.m_edit.ngram = new_ng.to_string();
+                    }
+                }
             }
             if let Some(idx) = self
                 .model_store
@@ -1019,6 +1066,10 @@ impl App {
                     &mut self.model_store.models[idx].params,
                     &reloaded.ram_keep_gib,
                 );
+                if self.model_store.models[idx].params.parallel != reloaded.parallel {
+                    self.model_store.models[idx].params.parallel = reloaded.parallel.clone();
+                    changed = true;
+                }
                 if self.model_store.models[idx].params.drafting != reloaded.drafting {
                     self.model_store.models[idx].params.drafting = reloaded.drafting.clone();
                     changed = true;
@@ -1030,6 +1081,22 @@ impl App {
                 if self.model_store.models[idx].params.reasoning_effort != reloaded.effort {
                     self.model_store.models[idx].params.reasoning_effort = reloaded.effort.clone();
                     changed = true;
+                }
+                if let Some(ref ex) = reloaded_extra {
+                    let new_ple = ex.ple_gguf.trim();
+                    let new_ng = ex.ngram.trim();
+                    if self.model_store.models[idx].params.ple_gguf != new_ple {
+                        invalidate_file_exists_cache(&self.model_store.models[idx].params.ple_gguf);
+                        invalidate_file_exists_cache(new_ple);
+                        self.model_store.models[idx].params.ple_gguf = new_ple.to_string();
+                        changed = true;
+                    }
+                    if self.model_store.models[idx].params.ngram != new_ng {
+                        invalidate_file_exists_cache(&self.model_store.models[idx].params.ngram);
+                        invalidate_file_exists_cache(new_ng);
+                        self.model_store.models[idx].params.ngram = new_ng.to_string();
+                        changed = true;
+                    }
                 }
                 if changed {
                     let entry = &mut self.model_store.models[idx];
@@ -1626,6 +1693,66 @@ impl App {
             .wrap(),
         );
     }
+}
+
+fn sanitize_strata_extra_for_save(
+    to_save: &mut script::StrataConfigExtra,
+    saved: &script::StrataConfigExtra,
+) -> Vec<&'static str> {
+    let mut skipped = Vec::new();
+    let spec_s = to_save.spec.trim();
+    if !spec_s.is_empty() && !spec_s.parse::<u32>().is_ok_and(|n| n > 0) {
+        to_save.spec = saved.spec.clone();
+        skipped.push("--spec");
+    }
+    let minp_s = to_save.spec_min_p.trim();
+    if !minp_s.is_empty()
+        && !minp_s
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+    {
+        to_save.spec_min_p = saved.spec_min_p.clone();
+        skipped.push("--spec-min-p");
+    }
+    let mtp_s = to_save.qwen4_mtp_spec.trim();
+    if !mtp_s.is_empty() && !mtp_s.parse::<u32>().is_ok_and(|n| n > 0) {
+        to_save.qwen4_mtp_spec = saved.qwen4_mtp_spec.clone();
+        skipped.push("qwen4_mtp_spec");
+    }
+    let vr_s = to_save.vram_reserve_mib.trim();
+    if !vr_s.is_empty() && vr_s.parse::<u64>().is_err() {
+        to_save.vram_reserve_mib = saved.vram_reserve_mib.clone();
+        skipped.push("vram_reserve_mib");
+    }
+    let batch_s = to_save.batch.trim();
+    if !batch_s.is_empty() && !batch_s.parse::<u32>().is_ok_and(|n| n >= 1) {
+        to_save.batch = saved.batch.clone();
+        skipped.push("--batch");
+    }
+    let cap_s = to_save.draft_cap.trim();
+    if !cap_s.is_empty() && !cap_s.parse::<u32>().is_ok_and(|n| n >= 1) {
+        to_save.draft_cap = saved.draft_cap.clone();
+        skipped.push("--draft-cap");
+    }
+    let pcie_s = to_save.pcie_frac.trim();
+    if !pcie_s.is_empty()
+        && !pcie_s
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+    {
+        to_save.pcie_frac = saved.pcie_frac.clone();
+        skipped.push("--pcie-frac");
+    }
+    let dc_s = to_save.draft_conf.trim();
+    if !dc_s.is_empty()
+        && !dc_s
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+    {
+        to_save.draft_conf = saved.draft_conf.clone();
+        skipped.push("--draft-conf");
+    }
+    skipped
 }
 
 fn apply_strata_env_to_model_params(

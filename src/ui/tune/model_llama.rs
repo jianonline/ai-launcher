@@ -199,7 +199,7 @@ impl App {
                         };
                         let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
                             gpu_w.saturating_add(comp_sz),
-                            if cpu_only { 0 } else { kv_per_tok },
+                            if cpu_only || self.m_edit.no_kv_offload { 0 } else { kv_per_tok },
                             ctx_tokens,
                             &self.m_edit.kv,
                             parallel,
@@ -1247,15 +1247,26 @@ impl App {
                             "API Key (--api-key)",
                             i18n::t("为 OpenAI 兼容接口设置 Bearer 访问密钥，留空不鉴权"),
                             |ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.m_edit.api_key)
-                                        .password(true)
-                                        .desired_width(220.0_f32.min((ui.available_width() - 8.0).max(80.0)))
-                                        .hint_text(i18n::t("留空=不鉴权")),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.api_key)
+                                            .password(true)
+                                            .desired_width(220.0_f32.min((ui.available_width() - 8.0).max(80.0)))
+                                            .hint_text(i18n::t("留空=不鉴权")),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    if !self.m_edit.no_api_key
+                                        && !self.m_edit.api_key.trim().is_empty()
+                                        && !script::valid_api_key(&self.m_edit.api_key)
+                                    {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("API Key 不能包含空格、引号或特殊符号"),
+                                        );
+                                    }
+                                });
                             },
                         );
                         ui.separator();

@@ -157,7 +157,7 @@ pub(crate) fn estimate_gpu_weight_bytes_with_resolved(
             }
         } else {
             let n = script::norm_path_cmp(sh);
-            if !main_shards_norm.contains(&n) {
+            if !main_shards_norm.contains(&n) && !counted_ram.contains(&n) {
                 gpu_w = gpu_w.saturating_add(file_size_of(sh));
             }
         }
@@ -166,7 +166,10 @@ pub(crate) fn estimate_gpu_weight_bytes_with_resolved(
         let mut counted_gpu: std::collections::HashSet<String> =
             main_shards_norm.iter().cloned().collect();
         if !sh.is_empty() && !is_ram_table_companion_path(sh) {
-            counted_gpu.insert(script::norm_path_cmp(sh));
+            let nsh = script::norm_path_cmp(sh);
+            if !counted_ram.contains(&nsh) {
+                counted_gpu.insert(nsh);
+            }
         }
         for s in &resolved.shards {
             if s.index <= 1 || !matches!(s.source, script::ShardSource::Manual | script::ShardSource::AutoReused) {
@@ -180,6 +183,22 @@ pub(crate) fn estimate_gpu_weight_bytes_with_resolved(
             if sz == 0 {
                 continue;
             }
+            if s.source == script::ShardSource::Manual {
+                if let Some(dir) = std::path::Path::new(&m.path).parent() {
+                    let local_slot = dir.join(&s.expected_filename).to_string_lossy().to_string();
+                    let nlocal = script::norm_path_cmp(&local_slot);
+                    if nlocal != nsp
+                        && !counted_ram.contains(&nlocal)
+                        && counted_gpu.contains(&nlocal)
+                    {
+                        let local_sz = file_size_of(&local_slot);
+                        if local_sz > 0 {
+                            gpu_w = gpu_w.saturating_sub(local_sz);
+                            counted_gpu.remove(&nlocal);
+                        }
+                    }
+                }
+            }
             if is_ram_table_companion_path(sp) {
                 if !counted_ram.contains(&nsp) {
                     counted_ram.push(nsp);
@@ -188,22 +207,6 @@ pub(crate) fn estimate_gpu_weight_bytes_with_resolved(
             } else {
                 if counted_ram.contains(&nsp) {
                     continue;
-                }
-                if s.source == script::ShardSource::Manual {
-                    if let Some(dir) = std::path::Path::new(&m.path).parent() {
-                        let local_slot = dir.join(&s.expected_filename).to_string_lossy().to_string();
-                        let nlocal = script::norm_path_cmp(&local_slot);
-                        if nlocal != nsp
-                            && !counted_ram.contains(&nlocal)
-                            && counted_gpu.contains(&nlocal)
-                        {
-                            let local_sz = file_size_of(&local_slot);
-                            if local_sz > 0 {
-                                gpu_w = gpu_w.saturating_sub(local_sz);
-                                counted_gpu.remove(&nlocal);
-                            }
-                        }
-                    }
                 }
                 if counted_gpu.insert(nsp) {
                     gpu_w = gpu_w.saturating_add(sz);
@@ -318,40 +321,6 @@ pub(crate) fn total_model_file_size(p: &std::path::Path) -> u64 {
         }
     }
     if sum > 0 { sum } else { single }
-}
-
-/// 同 `total_model_file_size`，但额外计入通过 `shard_overrides` / 跨子目录自动复用的分片字节数。
-pub(crate) fn total_model_file_size_with_shards(
-    p: &std::path::Path,
-    shard_overrides: &std::collections::BTreeMap<u32, String>,
-    legacy_shard: &str,
-    extra_dirs: &[String],
-) -> u64 {
-    let p_str = p.to_string_lossy();
-    let Some(summary) = script::resolve_model_shards(&p_str, shard_overrides, legacy_shard, extra_dirs) else {
-        return total_model_file_size(p);
-    };
-    let mut sum = 0u64;
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for s in summary.shards {
-        let Some(sp) = s.path else {
-            continue;
-        };
-        let key = script::norm_path_cmp(&sp);
-        if !seen.insert(key) {
-            continue;
-        }
-        if let Ok(sm) = std::fs::metadata(&sp) {
-            if sm.is_file() {
-                sum = sum.saturating_add(sm.len());
-            }
-        }
-    }
-    if sum > 0 {
-        sum
-    } else {
-        total_model_file_size(p)
-    }
 }
 
 /// 根据本机总显存、模型 GGUF 元数据与目标引擎（llama.cpp / Strata），一键推荐最优安全参数组合。
@@ -757,6 +726,87 @@ mod vram_tests {
         let (gpu_w, ram_tbl) = super::estimate_gpu_weight_bytes(&m, &params, 12_000, |_| 8_000);
         assert_eq!(gpu_w, 12_000, "Strata 引擎不应把残留 llama --shard 累加进显存权重");
         assert_eq!(ram_tbl, 0);
+    }
+
+    #[test]
+    fn test_estimate_gpu_weight_bytes_no_double_count_non_ram_shard_matching_ple() {
+        let p1 = "/models/Base-00001-of-00002.gguf";
+        let extra = "/models/extra_companion.gguf";
+        let m = crate::model_store::LlamaModel {
+            name: "Base".into(),
+            path: p1.into(),
+            ..Default::default()
+        };
+        let params = ModelParams {
+            ple_gguf: extra.into(),
+            shard: extra.into(),
+            ..Default::default()
+        };
+        let (gpu_w, ram_tbl) = super::estimate_gpu_weight_bytes_with_resolved(
+            &m,
+            &params,
+            10_000,
+            None,
+            |p| if p == extra { 4_000 } else { 5_000 },
+        );
+        assert_eq!(ram_tbl, 4_000, "ple_gguf 应计入 RAM 表");
+        assert_eq!(gpu_w, 10_000, "同路径的非 RAM 命名 --shard 不应重复累加进 GPU 权重");
+    }
+
+    #[test]
+    fn test_estimate_gpu_weight_bytes_manual_ram_override_subtracts_local_shard() {
+        let p1 = "/models/M-00001-of-00002.gguf";
+        let local2 = "/models/M-00002-of-00002.gguf";
+        let override_ram = "/alt/M-ngram-00002-of-00002.gguf";
+        let m = crate::model_store::LlamaModel {
+            name: "M".into(),
+            path: p1.into(),
+            ..Default::default()
+        };
+        let resolved = crate::script::ResolvedShardSummary {
+            total: 2,
+            present: 2,
+            reused: 0,
+            manual: 1,
+            missing: Vec::new(),
+            broken_manual: Vec::new(),
+            shards: vec![
+                crate::script::ResolvedShard {
+                    index: 1,
+                    total: 2,
+                    expected_filename: "M-00001-of-00002.gguf".into(),
+                    source: crate::script::ShardSource::Local,
+                    path: Some(p1.into()),
+                    candidates: Vec::new(),
+                },
+                crate::script::ResolvedShard {
+                    index: 2,
+                    total: 2,
+                    expected_filename: "M-00002-of-00002.gguf".into(),
+                    source: crate::script::ShardSource::Manual,
+                    path: Some(override_ram.into()),
+                    candidates: Vec::new(),
+                },
+            ],
+        };
+        let (gpu_w, ram_tbl) = super::estimate_gpu_weight_bytes_with_resolved(
+            &m,
+            &ModelParams::default(),
+            20_000,
+            Some(&resolved),
+            |p| {
+                let np = crate::script::norm_path_cmp(p);
+                if np == crate::script::norm_path_cmp(p1) || np == crate::script::norm_path_cmp(local2) {
+                    10_000
+                } else if np == crate::script::norm_path_cmp(override_ram) {
+                    7_000
+                } else {
+                    0
+                }
+            },
+        );
+        assert_eq!(gpu_w, 10_000, "用 RAM 表命名的手动覆盖替换本地分片 2 时应扣除本地分片 2");
+        assert_eq!(ram_tbl, 7_000, "替换后的 RAM 表覆盖文件应计入主机内存表");
     }
 }
 

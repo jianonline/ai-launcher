@@ -1,5 +1,6 @@
 //! 模型库详情面板：头部徽章、显存适配、运行时指标、启停按钮与日志/用量页。
 
+use super::actions::resolve_chat_bearer;
 use super::model_form::ModelFormCtx;
 use crate::*;
 
@@ -504,7 +505,7 @@ impl App {
                     }
                     if meta.vocab_size > 0 {
                         let v_lbl = if meta.vocab_size >= 1000 {
-                            format!("{}K", (meta.vocab_size + 500) / 1000)
+                            format!("{}K", meta.vocab_size.saturating_add(500) / 1000)
                         } else {
                             meta.vocab_size.to_string()
                         };
@@ -1007,10 +1008,29 @@ impl App {
                         }
                         if set_kv_q4 {
                             entry.params.kv = "q4_0".to_string();
+                            let arch_l = entry.arch.trim().to_ascii_lowercase();
+                            let name_l = entry.name.trim().to_ascii_lowercase();
+                            let path_l = entry.path.trim().to_ascii_lowercase();
+                            let any_has = |k: &str| {
+                                arch_l.contains(k) || name_l.contains(k) || path_l.contains(k)
+                            };
                             let is_qwen4 = strata_series.as_ref().is_some_and(|si| {
                                 si.component.eq_ignore_ascii_case("strata-q4-lite")
-                            });
-                            if is_strata && !is_qwen4 && entry.params.kv_offload.trim().is_empty() {
+                            }) || any_has("qwen4");
+                            let supports_kv_offload = !script::is_strata_file(&entry.path)
+                                && !is_qwen4
+                                && !(any_has("nemochonk")
+                                    || any_has("glimmer")
+                                    || any_has("dsv41")
+                                    || any_has("deepseek41")
+                                    || any_has("deepseek-v4.1")
+                                    || any_has("hy4")
+                                    || any_has("ling32")
+                                    || any_has("ling-3.2"));
+                            if is_strata
+                                && supports_kv_offload
+                                && entry.params.kv_offload.trim().is_empty()
+                            {
                                 entry.params.kv_offload = "auto".to_string();
                             } else if !is_strata
                                 && (entry.params.fa.trim().is_empty()
@@ -1436,11 +1456,13 @@ impl App {
                 let port_owned = mport.clone();
                 let tk = format!("m:{}", m.name);
                 let no_api_key = m.params.no_api_key;
+                let model_api_key = m.params.api_key.clone();
                 let strata_target = if is_strata {
                     Some(UsageStrata::ModelPreset {
                         cache_id: tk.clone(),
                         preset: script::strata_model_preset(&m),
                         no_api_key,
+                        api_key: model_api_key.clone(),
                     })
                 } else {
                     None
@@ -1449,23 +1471,12 @@ impl App {
                 let ctx2 = ui.ctx().clone();
                 std::thread::spawn(move || {
                     let _guard = proc::BusyGuard::new(busy_q);
-                    let bearer = match strata_target {
-                        Some(UsageStrata::ModelPreset { cache_id, preset, no_api_key }) => {
-                            let gk = script::global_strata_api_key();
-                            let gkt = gk.trim();
-                            if !gkt.is_empty() && script::valid_api_key(gkt) {
-                                Some(gkt.to_string())
-                            } else if no_api_key {
-                                None
-                            } else {
-                                script::port_api_key_for(&port_owned).or_else(|| {
-                                    script::resolve_strata_preset_key(&cache_id, &preset)
-                                })
-                            }
-                        }
-                        _ if no_api_key => None,
-                        _ => script::port_api_key_for(&port_owned),
-                    };
+                    let bearer = resolve_chat_bearer(
+                        strata_target.as_ref(),
+                        &port_owned,
+                        &model_api_key,
+                        no_api_key,
+                    );
                     let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref(), 128);
                     results
                         .lock()
@@ -1473,6 +1484,7 @@ impl App {
                         .push(BgUiResult::QuickChatDone {
                             target_key: tk,
                             res,
+                            is_bench: true,
                         });
                     ctx2.request_repaint();
                 });

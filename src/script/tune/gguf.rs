@@ -733,6 +733,31 @@ pub fn physical_cores() -> usize {
         }
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
+            if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+                let mut cores = std::collections::HashSet::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if let Some(rest) = name.strip_prefix("cpu") {
+                        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                            let topo = entry.path().join("topology");
+                            if let (Ok(pkg), Ok(core)) = (
+                                std::fs::read_to_string(topo.join("physical_package_id")),
+                                std::fs::read_to_string(topo.join("core_id")),
+                            ) {
+                                let pkg = pkg.trim();
+                                let core = core.trim();
+                                if !pkg.is_empty() && !core.is_empty() {
+                                    cores.insert((pkg.to_string(), core.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !cores.is_empty() {
+                    return cores.len();
+                }
+            }
             if let Ok(t) = std::fs::read_to_string("/proc/cpuinfo") {
                 let n = t
                     .lines()

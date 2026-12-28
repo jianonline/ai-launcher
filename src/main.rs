@@ -76,14 +76,6 @@ fn main() -> eframe::Result {
     let cfg_head = config::Config::load();
     i18n::reload_packs();
     let _ = i18n::set_by_code(&cfg_head.lang);
-/// 窗口/任务栏图标：assets/icon64.rgba（64x64 原始 RGBA，零依赖解码）
-fn app_icon() -> egui::IconData {
-    egui::IconData {
-        rgba: include_bytes!("../assets/icon64.rgba").to_vec(),
-        width: 64,
-        height: 64,
-    }
-}
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -104,6 +96,15 @@ fn app_icon() -> egui::IconData {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// 窗口/任务栏图标：assets/icon64.rgba（64x64 原始 RGBA，零依赖解码）
+fn app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../assets/icon64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    }
 }
 
 /// 当前选中的脚本编号（None 表示未选中）
@@ -140,6 +141,8 @@ pub(crate) enum BgActionResult {
         reset_tab: bool,
     },
     Message {
+        target_key: Option<String>,
+        is_stop: bool,
         stopped: Vec<String>,
         msg: String,
         failed: bool,
@@ -255,6 +258,7 @@ pub(crate) enum BgUiResult {
     QuickChatDone {
         target_key: String,
         res: Result<script::QuickChatReply, String>,
+        is_bench: bool,
     },
     PickedChatImage(Option<std::path::PathBuf>),
     PickedChatPanelImage(Option<std::path::PathBuf>),
@@ -306,7 +310,12 @@ pub(crate) enum BgUiResult {
 #[derive(Clone)]
 pub(crate) enum UsageStrata {
     Script(Box<script::ModelScript>),
-    ModelPreset { cache_id: String, preset: String, no_api_key: bool },
+    ModelPreset {
+        cache_id: String,
+        preset: String,
+        no_api_key: bool,
+        api_key: String,
+    },
 }
 
 /// 一键优化：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）。
@@ -461,6 +470,7 @@ struct App {
     strata_probe_at: Option<(String, std::time::Instant)>,
     strata_probe_fails: std::sync::Arc<std::sync::atomic::AtomicU32>,
     strata_probe_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    strata_probe_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Strata 实时流状态与历史缓冲（供「监测」页消费）
     strata_monitor_paused: bool,
     strata_monitor_pinned_key: Option<String>,
@@ -608,6 +618,7 @@ struct App {
     router_idle_buf: String,
     router_api_key_buf: String,
     router_strata_synced: bool,
+    router_pause_reason: Option<String>,
     /// 脚本详情页「端口」独立输入缓冲（跨帧持久，解决每帧重置无法输入）
     edit_script_port_key: Option<String>,
     edit_script_port: String,
@@ -765,6 +776,10 @@ impl App {
                 .unwrap_or_default()
         };
         let launch_log = script::load_ops_log(cfg0.log_retention_days);
+        let strata_probe_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut strata_stream =
+            crate::ui::panels::strata_monitor::StrataStreamHandle::default();
+        strata_stream.set_probe_gen(strata_probe_gen.clone());
         Self {
             scripts_view: scripts.iter().map(script::ScriptView::of).collect(),
             scripts,
@@ -863,10 +878,11 @@ impl App {
             strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_probe_at: None,
             strata_probe_fails: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            strata_probe_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            strata_probe_gen,
+            strata_probe_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             strata_monitor_paused: false,
             strata_monitor_pinned_key: None,
-            strata_stream: crate::ui::panels::strata_monitor::StrataStreamHandle::default(),
+            strata_stream,
             strata_monitor_history: crate::ui::panels::strata_monitor::StrataMonitorHistory::default(),
             llama_stats_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llama_stats_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -963,6 +979,7 @@ impl App {
             router_idle_buf,
             router_api_key_buf,
             router_strata_synced: false,
+            router_pause_reason: None,
             edit_script_port_key: None,
             edit_script_port: String::new(),
             editing: None,
@@ -1059,6 +1076,25 @@ impl App {
         );
     }
 
+    /// 调优、基准测速或引擎更新期间暂停路由转发，空闲时自动恢复。
+    pub(crate) fn sync_router_pause(&mut self) {
+        use std::sync::atomic::Ordering;
+        let busy = self.tune_busy.load(Ordering::SeqCst)
+            || self.strata_tune_busy.load(Ordering::SeqCst)
+            || self.bench_busy.load(Ordering::SeqCst)
+            || self.ab_bench_busy.load(Ordering::SeqCst)
+            || self.engine_job.running;
+        let reason = if busy {
+            Some(i18n::t("正在进行参数调优/基准测速/引擎更新，路由暂时暂停").to_string())
+        } else {
+            None
+        };
+        if reason != self.router_pause_reason {
+            self.router_pause_reason = reason.clone();
+            self.router.set_paused(reason);
+        }
+    }
+
     /// 重置 Strata 监控探活与 SSE 流状态并递增代次，防止在途旧探针回写污染新目标缓存或退避计数。
     pub(crate) fn reset_strata_probe_state(&mut self, clear_cache: bool) {
         use std::sync::atomic::Ordering;
@@ -1095,6 +1131,7 @@ impl App {
         let cell = self.strata_cache.clone();
         let busy = self.strata_probe_busy.clone();
         let fails = self.strata_probe_fails.clone();
+        let probe_seq = self.strata_probe_seq.clone();
         let ctx = ctx.clone();
         let s = s.clone();
         std::thread::spawn(move || {
@@ -1113,7 +1150,10 @@ impl App {
             }
             let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
             match snap {
-                Some(v) => *g = Some((skey, v)),
+                Some(v) => {
+                    *g = Some((skey, v));
+                    probe_seq.fetch_add(1, Ordering::Release);
+                }
                 None => {
                     if g.as_ref().is_some_and(|(k, _)| k == &skey) {
                         *g = None;
@@ -1153,13 +1193,21 @@ impl App {
         let cell = self.strata_cache.clone();
         let busy = self.strata_probe_busy.clone();
         let fails = self.strata_probe_fails.clone();
+        let probe_seq = self.strata_probe_seq.clone();
         let ctx = ctx.clone();
         let port_owned = port.trim().to_string();
         let preset = script::strata_model_preset(m);
+        let model_api_key = m.params.api_key.clone();
         let no_api_key = m.params.no_api_key;
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            let snap = script::strata_snapshot_by_preset(&port_owned, &mkey, &preset, no_api_key);
+            let snap = script::strata_snapshot_by_preset(
+                &port_owned,
+                &mkey,
+                &preset,
+                &model_api_key,
+                no_api_key,
+            );
             if gen_ref.load(Ordering::SeqCst) != gen_now {
                 return;
             }
@@ -1173,7 +1221,10 @@ impl App {
             }
             let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
             match snap {
-                Some(v) => *g = Some((mkey, v)),
+                Some(v) => {
+                    *g = Some((mkey, v));
+                    probe_seq.fetch_add(1, Ordering::Release);
+                }
                 None => {
                     if g.as_ref().is_some_and(|(k, _)| k == &mkey) {
                         *g = None;
@@ -1354,7 +1405,7 @@ impl App {
         enum ProbeTarget {
             Llama { name: String, port: String },
             StrataScript { name: String, port: String, script: Box<script::ModelScript> },
-            StrataModel { name: String, port: String, cache_id: String, preset: String, no_api_key: bool },
+            StrataModel { name: String, port: String, cache_id: String, preset: String, model_api_key: String, no_api_key: bool },
         }
         let mut targets: Vec<ProbeTarget> = Vec::new();
         for s in &self.scripts {
@@ -1393,6 +1444,7 @@ impl App {
                     port,
                     cache_id: format!("m:{}", m.name),
                     preset: script::strata_model_preset(m),
+                    model_api_key: m.params.api_key.clone(),
                     no_api_key: m.params.no_api_key,
                 });
             } else {
@@ -1431,12 +1483,14 @@ impl App {
                         port,
                         cache_id,
                         preset,
+                        model_api_key,
                         no_api_key,
                     } => {
                         let _ = script::usage_tick_strata_preset_for_model(
                             &port,
                             &cache_id,
                             &preset,
+                            &model_api_key,
                             no_api_key,
                             &name,
                         );
@@ -1610,9 +1664,16 @@ impl App {
             && self.config.lan_share
             && self.config.router_api_key.trim().is_empty()
         {
-            let key = config::generate_router_api_key();
-            self.config.router_api_key = key.clone();
-            Some(key)
+            match config::generate_router_api_key() {
+                Ok(key) => {
+                    self.config.router_api_key = key.clone();
+                    Some(key)
+                }
+                Err(e) => {
+                    self.set_msg(crate::tf!("生成路由 API Key 失败，未启用局域网鉴权：{}", e), true);
+                    return false;
+                }
+            }
         } else {
             None
         };
@@ -2376,7 +2437,7 @@ impl App {
             .llama_stats_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.last_launch = None;
+        let mkey = format!("m:{}", m.name);
         // 记录最近使用时间与最新文件体积，供「最近使用 / 文件大小」排序
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2486,6 +2547,8 @@ impl App {
             let failed = res.is_err();
             let msg = res.unwrap_or_else(|e| e);
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(BgActionResult::Message {
+                target_key: Some(mkey),
+                is_stop: false,
                 stopped: stopped_keys,
                 msg,
                 failed,
@@ -2523,7 +2586,10 @@ impl App {
             .llama_stats_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.last_launch = None;
+        let mkey = format!("m:{}", m.name);
+        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &mkey) {
+            self.last_launch = None;
+        }
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
         let ctx2 = ctx.clone();
@@ -2532,6 +2598,8 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let msg = script::stop_llama_direct(&m);
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(BgActionResult::Message {
+                target_key: Some(mkey),
+                is_stop: true,
                 stopped: Vec::new(),
                 msg,
                 failed: false,
@@ -2558,14 +2626,18 @@ impl Drop for App {
             .cloned()
             .collect();
         let (tx, rx) = std::sync::mpsc::channel();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         std::thread::spawn(move || {
+            script::kill_all_owned_pids();
             for s in &active {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
                 let _ = script::stop_script(s);
             }
-            script::kill_all_owned_pids();
             let _ = tx.send(());
         });
-        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
         script::flush_usage();
     }
 }

@@ -524,43 +524,24 @@ fn win_replace_file(tmp: &std::path::Path, dst: &std::path::Path) -> std::io::Re
 }
 
 /// 生成统一路由入站鉴权用的随机 API Key（`sk-` + 48 位小写十六进制，192-bit 熵）。
-pub fn generate_router_api_key() -> String {
+/// 强熵源不可用时直接返回错误；LAN 路由暴露在 `0.0.0.0` 上，绝不能降级为可预测密钥。
+pub fn generate_router_api_key() -> std::io::Result<String> {
     let mut bytes = [0u8; 24];
-    let filled = {
-        #[cfg(target_os = "windows")]
-        {
-            #[link(name = "advapi32")]
-            extern "system" {
-                fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
-            }
-            // SAFETY: bytes is a valid writable 24-byte buffer.
-            unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) != 0 }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            use std::io::Read;
-            std::fs::File::open("/dev/urandom")
-                .and_then(|mut f| f.read_exact(&mut bytes))
-                .is_ok()
+        // SAFETY: bytes is a valid writable 24-byte buffer.
+        if unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) } == 0 {
+            return Err(std::io::Error::other("SystemFunction036 (RtlGenRandom) failed"));
         }
-    };
-    if !filled {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
-        let ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let pid = std::process::id() as u64;
-        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut s0 = ns ^ pid.rotate_left(17) ^ seq.wrapping_mul(0x9e3779b97f4a7c15);
-        for chunk in bytes.chunks_mut(8) {
-            s0 ^= s0 >> 12;
-            s0 ^= s0 << 25;
-            s0 ^= s0 >> 27;
-            let val = s0.wrapping_mul(0x2545f4914f6cdd1d).to_le_bytes();
-            chunk.copy_from_slice(&val[..chunk.len()]);
-        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes))?;
     }
     let mut out = String::with_capacity(3 + bytes.len() * 2);
     out.push_str("sk-");
@@ -568,7 +549,7 @@ pub fn generate_router_api_key() -> String {
         use std::fmt::Write;
         let _ = write!(&mut out, "{:02x}", b);
     }
-    out
+    Ok(out)
 }
 
 /// 配置与模型库一键备份快照（包含 `config.json` 与 `models.json`，方便换机迁移）。
@@ -848,6 +829,18 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         }
     };
     bak.config.router_api_key = clean_api_key(&bak.config.router_api_key);
+    let clean_model_params = |p: &mut crate::model_store::ModelParams| {
+        p.extra = clean_extra(&p.extra);
+        p.api_key = clean_api_key(&p.api_key);
+        p.shard = strip_ctrl(&p.shard);
+        p.ple_gguf = strip_ctrl(&p.ple_gguf);
+        p.ngram = strip_ctrl(&p.ngram);
+        p.mtp = strip_ctrl(&p.mtp);
+        p.draft = strip_ctrl(&p.draft);
+        p.draft_vocab = strip_ctrl(&p.draft_vocab);
+        p.cache_disk = strip_ctrl(&p.cache_disk);
+        p.qwen4_route.clear();
+    };
     let mut seen_models = std::collections::HashSet::new();
     bak.models.models.retain_mut(|m| {
         let trimmed = strip_ctrl(&m.name);
@@ -870,36 +863,22 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
             m.engine = "strata".to_string();
         }
         m.port = clean_port(&m.port);
-        m.params.extra = clean_extra(&m.params.extra);
-        m.params.api_key = clean_api_key(&m.params.api_key);
-        m.params.shard = strip_ctrl(&m.params.shard);
-        m.params.ple_gguf = strip_ctrl(&m.params.ple_gguf);
-        m.params.ngram = strip_ctrl(&m.params.ngram);
-        m.params.mtp = strip_ctrl(&m.params.mtp);
-        m.params.draft = strip_ctrl(&m.params.draft);
-        m.params.draft_vocab = strip_ctrl(&m.params.draft_vocab);
-        m.params.cache_disk = strip_ctrl(&m.params.cache_disk);
-        m.params.qwen4_route.clear();
+        clean_model_params(&mut m.params);
+        clean_model_params(&mut m.tuned);
+        let strata_shape = crate::model_store::known_strata_shape(m);
         if crate::script::resolve_engine(m) == "strata" {
-            m.params.reasoning_effort =
-                crate::model_store::normalize_strata_effort_str(&m.params.reasoning_effort);
+            crate::model_store::sanitize_strata_params(&mut m.params, strata_shape.as_deref());
+            crate::model_store::sanitize_strata_params(&mut m.tuned, strata_shape.as_deref());
         }
-        for prof in [&mut m.llama_profile, &mut m.strata_profile].into_iter().flatten() {
+        for prof in [&mut m.llama_profile, &mut m.strata_profile]
+            .into_iter()
+            .flatten()
+        {
             prof.port = clean_port(&prof.port);
-            prof.params.extra = clean_extra(&prof.params.extra);
-            prof.params.api_key = clean_api_key(&prof.params.api_key);
-            prof.params.shard = strip_ctrl(&prof.params.shard);
-            prof.params.ple_gguf = strip_ctrl(&prof.params.ple_gguf);
-            prof.params.ngram = strip_ctrl(&prof.params.ngram);
-            prof.params.mtp = strip_ctrl(&prof.params.mtp);
-            prof.params.draft = strip_ctrl(&prof.params.draft);
-            prof.params.draft_vocab = strip_ctrl(&prof.params.draft_vocab);
-            prof.params.cache_disk = strip_ctrl(&prof.params.cache_disk);
-            prof.params.qwen4_route.clear();
+            clean_model_params(&mut prof.params);
         }
         if let Some(prof) = m.strata_profile.as_mut() {
-            prof.params.reasoning_effort =
-                crate::model_store::normalize_strata_effort_str(&prof.params.reasoning_effort);
+            crate::model_store::sanitize_strata_params(&mut prof.params, strata_shape.as_deref());
         }
         let mut seen_tags = std::collections::HashSet::new();
         m.tags.retain_mut(|t| {
@@ -927,19 +906,9 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         }
         p.name = name;
         p.engine = eng;
-        p.params.extra = clean_extra(&p.params.extra);
-        p.params.api_key = clean_api_key(&p.params.api_key);
-        p.params.shard = strip_ctrl(&p.params.shard);
-        p.params.ple_gguf = strip_ctrl(&p.params.ple_gguf);
-        p.params.ngram = strip_ctrl(&p.params.ngram);
-        p.params.mtp = strip_ctrl(&p.params.mtp);
-        p.params.draft = strip_ctrl(&p.params.draft);
-        p.params.draft_vocab = strip_ctrl(&p.params.draft_vocab);
-        p.params.cache_disk = strip_ctrl(&p.params.cache_disk);
-        p.params.qwen4_route.clear();
+        clean_model_params(&mut p.params);
         if p.engine == "strata" {
-            p.params.reasoning_effort =
-                crate::model_store::normalize_strata_effort_str(&p.params.reasoning_effort);
+            crate::model_store::sanitize_strata_params(&mut p.params, None);
         }
         true
     });
@@ -1286,7 +1255,7 @@ mod tests {
                 "version": 1,
                 "models": {
                     "models": [{
-                        "name": "Qwen4",
+                        "name": "Qwen4-35B-A3B",
                         "path": "/m/qwen4.strata",
                         "engine": "strata",
                         "params": { "qwen4_route": "q4_lite", "reasoning_effort": "medium" },
@@ -1311,15 +1280,15 @@ mod tests {
         assert_eq!(sp_ret.params.reasoning_effort, "high");
         let pr_ret = &san_retired.models.presets[0];
         assert_eq!(pr_ret.params.qwen4_route, "");
-        assert_eq!(pr_ret.params.reasoning_effort, "high");
+        assert_eq!(pr_ret.params.reasoning_effort, "medium");
 
         let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]
     fn test_generate_router_api_key_format_and_uniqueness() {
-        let k1 = generate_router_api_key();
-        let k2 = generate_router_api_key();
+        let k1 = generate_router_api_key().unwrap();
+        let k2 = generate_router_api_key().unwrap();
         assert!(k1.starts_with("sk-"));
         assert_eq!(k1.len(), 3 + 48);
         assert!(k1[3..].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
@@ -1337,6 +1306,93 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"v":1}"#);
         atomic_write_private(&target, br#"{"v":2}"#).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"v":2}"#);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_import_backup_sanitizes_tuned_fields() {
+        let td = std::env::temp_dir().join(format!("ai_cfg_tuned_san_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let bak = td.join("tuned_dirty.json");
+        std::fs::write(
+            &bak,
+            serde_json::json!({
+                "version": 1,
+                "config": {},
+                "models": {
+                    "models": [
+                        {
+                            "name": "Qwen4-35B-A3B",
+                            "path": "/m/qwen4.strata",
+                            "engine": "strata",
+                            "tuned": {
+                                "qwen4_route": "q4_lite",
+                                "mtp": "/tmp/bad.mtp.gguf",
+                                "reasoning_effort": "medium",
+                                "api_key": "bad key",
+                                "extra": "--a\r\n--b"
+                            }
+                        },
+                        {
+                            "name": "LlamaModel",
+                            "path": "/m/llama.gguf",
+                            "engine": "llama",
+                            "tuned": {
+                                "qwen4_route": "main",
+                                "api_key": "bad key",
+                                "extra": "--x\n--y",
+                                "shard": "/s.gguf\r",
+                                "ple_gguf": "/p.gguf\t",
+                                "ngram": "/n.gguf\n",
+                                "mtp": "/m.mtp\r",
+                                "draft": "/d.gguf\n",
+                                "draft_vocab": "/dv\t",
+                                "cache_disk": "/cd\r"
+                            }
+                        }
+                    ],
+                    "presets": [
+                        {
+                            "name": "StrataMinimal",
+                            "engine": "strata",
+                            "params": {
+                                "qwen4_route": "q4_lite",
+                                "mtp": "/legacy/path.mtp",
+                                "reasoning_effort": "minimal"
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let san = import_backup(&bak).unwrap();
+        let sm = &san.models.models[0];
+        assert!(sm.tuned.qwen4_route.is_empty());
+        assert!(sm.tuned.mtp.is_empty());
+        assert_eq!(sm.tuned.reasoning_effort, "high");
+        assert!(sm.tuned.api_key.is_empty());
+        assert!(!sm.tuned.extra.chars().any(|c| c.is_control()));
+
+        let lm = &san.models.models[1];
+        assert!(lm.tuned.qwen4_route.is_empty());
+        assert!(lm.tuned.api_key.is_empty());
+        assert!(!lm.tuned.extra.chars().any(|c| c.is_control()));
+        assert_eq!(lm.tuned.shard, "/s.gguf");
+        assert_eq!(lm.tuned.ple_gguf, "/p.gguf");
+        assert_eq!(lm.tuned.ngram, "/n.gguf");
+        assert_eq!(lm.tuned.mtp, "/m.mtp");
+        assert_eq!(lm.tuned.draft, "/d.gguf");
+        assert_eq!(lm.tuned.draft_vocab, "/dv");
+        assert_eq!(lm.tuned.cache_disk, "/cd");
+
+        let pr = &san.models.presets[0];
+        assert!(pr.params.qwen4_route.is_empty());
+        assert!(pr.params.mtp.is_empty());
+        assert_eq!(pr.params.reasoning_effort, "low");
+
         let _ = std::fs::remove_dir_all(&td);
     }
 

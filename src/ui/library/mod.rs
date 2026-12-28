@@ -557,6 +557,7 @@ impl App {
             }
             if linked > 0 || cleared > 0 || comp_linked > 0 {
                 if self.save_models() {
+                    crate::invalidate_all_companion_caches();
                     self.edit_key = None;
                     self.sync_router();
                     let msg = if comp_linked > 0 {

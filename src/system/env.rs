@@ -93,26 +93,18 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
             let lines: Vec<&str> = gpu.lines().filter(|l| !l.trim().is_empty()).collect();
             let count = lines.len();
             let first = lines.first().copied().unwrap_or("");
-            let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
-            if parts.len() >= 3 {
-                let mb: f64 = parts[1]
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(0.0);
+            if let Some((name, mb, driver)) = parse_nvidia_env_csv_line(first) {
                 let vram_gb = if mb > 0.0 {
                     format!("{:.1}", mb / 1024.0)
                 } else {
                     "?".to_string()
                 };
-                let mut v = crate::tf!("{} / {} GB 显存 / 驱动 {}", parts[0], vram_gb, parts[2]);
+                let mut v = crate::tf!("{} / {} GB 显存 / 驱动 {}", name, vram_gb, driver);
                 if count > 1 {
                     let total_mb: f64 = lines
                         .iter()
-                        .filter_map(|l| l.split(',').nth(1))
-                        .filter_map(|s| s.trim().parse::<f64>().ok())
-                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .filter_map(|l| parse_nvidia_env_csv_line(l))
+                        .map(|(_, card_mb, _)| card_mb)
                         .sum();
                     if total_mb > mb + 1.0 {
                         v.push_str(&crate::tf!(
@@ -145,9 +137,18 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
             let nvcc = run_stdout("nvcc", &["--version"]);
             let nvcc_ver = nvcc
                 .lines()
-                .find(|l| l.to_lowercase().contains("release"))
-                .and_then(|l| l.split("release").nth(1))
-                .map(|r| r.split(',').next().unwrap_or("").trim().to_string())
+                .find_map(|l| {
+                    let low = l.to_ascii_lowercase();
+                    let idx = low.find("release")?;
+                    Some(
+                        l[idx + "release".len()..]
+                            .split(',')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                    )
+                })
                 .unwrap_or_default();
             let mut val = if cuda.is_empty() {
                 crate::i18n::t("驱动可用，但读不出支持的 CUDA 版本").to_string()
@@ -265,7 +266,7 @@ pub fn detect_amd_hip_version() -> Option<String> {
                         low.starts_with("amdhip64") && low.ends_with(".dll")
                     })
                     .collect();
-                dlls.sort_by_key(|a| version_sort_key(a));
+                dlls.sort_by_key(|a| amdhip_dll_version_key(a));
                 if let Some(last) = dlls.pop() {
                     let low = last.to_ascii_lowercase();
                     let stem = low.strip_prefix("amdhip64").unwrap_or(&low);
@@ -475,6 +476,69 @@ fn system_dark_uncached() -> bool {
         }
         // 认不出来就按深色（终端用户多半是深色主题）
         true
+    }
+}
+
+/// 解析 3 列 `nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits` 单行。
+/// 从右侧锚定最后 2 列（`memory.total`、`driver_version`），避免 GPU 名称本身含逗号导致列错位。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) fn parse_nvidia_env_csv_line(line: &str) -> Option<(String, f64, String)> {
+    let parts: Vec<&str> = line.split(',').map(|x| x.trim()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let base = parts.len() - 2;
+    let name = parts[..base].join(", ");
+    let mb = parts[base]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let driver = parts[base + 1].to_string();
+    Some((name, mb, driver))
+}
+
+/// 提取 `amdhip64*.dll` 文件名里的版本数值段（跳过 `amdhip64` 中的 `64`），
+/// 使 `amdhip64.dll` < `amdhip64_6.dll` < `amdhip64_7.dll` < `amdhip64_10.dll`。
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn amdhip_dll_version_key(name: &str) -> Vec<u64> {
+    let low = name.to_ascii_lowercase();
+    let stem = low.strip_prefix("amdhip64").unwrap_or(&low);
+    let stem = stem.strip_suffix(".dll").unwrap_or(stem);
+    let stem = stem.trim_matches(|c: char| c == '_' || c == '-' || c == '.');
+    stem.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amdhip_dll_version_key_orders_numeric_suffixes() {
+        let mut names = vec![
+            "amdhip64_10.dll",
+            "amdhip64_7.dll",
+            "amdhip64.dll",
+            "AMDHIP64_6.dll",
+        ];
+        names.sort_by_key(|n| amdhip_dll_version_key(n));
+        assert_eq!(
+            names,
+            vec!["amdhip64.dll", "AMDHIP64_6.dll", "amdhip64_7.dll", "amdhip64_10.dll"]
+        );
+    }
+
+    #[test]
+    fn parse_nvidia_env_csv_line_anchors_from_right() {
+        let (name, mb, drv) =
+            parse_nvidia_env_csv_line("NVIDIA H100, SXM5, 81559, 550.54.15").unwrap();
+        assert_eq!(name, "NVIDIA H100, SXM5");
+        assert_eq!(mb, 81559.0);
+        assert_eq!(drv, "550.54.15");
+        assert!(parse_nvidia_env_csv_line("bad line").is_none());
     }
 }
 

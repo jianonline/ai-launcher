@@ -116,9 +116,60 @@ impl DupScanReport {
         let mut next_dup_groups: Vec<DupFileGroup> = Vec::with_capacity(self.dup_groups.len());
 
         for mut grp in std::mem::take(&mut self.dup_groups) {
-            let mut removed_rep = false;
+            let has_rep = grp
+                .copies
+                .iter()
+                .any(|c| c.paths.iter().any(|p| script::norm_path_cmp(p) == nrep));
+            if !has_rep {
+                next_dup_groups.push(grp);
+                continue;
+            }
+            let Some(keep_idx) = grp
+                .copies
+                .iter()
+                .position(|c| c.paths.iter().any(|p| script::norm_path_cmp(p) == nkeep))
+            else {
+                // keep_src 不在当前重复组内：保留 replace_dst 与该组不误删，仅尝试刷新其真实 nlinks / vol_idx
+                if let Some((v, i, nl)) = file_identity_and_links(Path::new(replace_dst)) {
+                    for copy in &mut grp.copies {
+                        if copy.paths.iter().any(|p| script::norm_path_cmp(p) == nrep) {
+                            if copy.paths.len() == 1
+                                && is_valid_file_identity(v, i)
+                                && copy.vol_idx != (v, i)
+                            {
+                                copy.vol_idx = (v, i);
+                                changed = true;
+                            }
+                            if copy.nlinks != nl {
+                                copy.nlinks = nl;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                next_dup_groups.push(grp);
+                continue;
+            };
+            if grp.copies[keep_idx]
+                .paths
+                .iter()
+                .any(|p| script::norm_path_cmp(p) == nrep)
+            {
+                if let Some(nl) = live_keep_nlinks {
+                    if grp.copies[keep_idx].nlinks != nl {
+                        grp.copies[keep_idx].nlinks = nl;
+                        changed = true;
+                    }
+                }
+                next_dup_groups.push(grp);
+                continue;
+            }
+
             let mut rep_display: Option<String> = None;
-            for copy in &mut grp.copies {
+            for (cidx, copy) in grp.copies.iter_mut().enumerate() {
+                if cidx == keep_idx {
+                    continue;
+                }
                 let before = copy.paths.len();
                 copy.paths.retain(|p| {
                     if script::norm_path_cmp(p) == nrep {
@@ -131,7 +182,6 @@ impl DupScanReport {
                     }
                 });
                 if copy.paths.len() < before {
-                    removed_rep = true;
                     if let Some(first_rem) = copy.paths.first() {
                         copy.nlinks = file_identity_and_links(Path::new(first_rem))
                             .map(|(_, _, nl)| nl)
@@ -139,30 +189,21 @@ impl DupScanReport {
                     }
                 }
             }
-            if !removed_rep {
-                next_dup_groups.push(grp);
-                continue;
-            }
             changed = true;
-            grp.copies.retain(|c| !c.paths.is_empty());
 
             let rep_path = rep_display.unwrap_or_else(|| replace_dst.to_string());
-            if let Some(keep_copy) = grp
-                .copies
-                .iter_mut()
-                .find(|c| c.paths.iter().any(|p| script::norm_path_cmp(p) == nkeep))
-            {
-                if !keep_copy.paths.iter().any(|p| script::norm_path_cmp(p) == nrep) {
-                    keep_copy.paths.push(rep_path);
-                    keep_copy.paths.sort();
-                }
-                keep_copy.nlinks = live_keep_nlinks.unwrap_or_else(|| {
-                    keep_copy
-                        .nlinks
-                        .saturating_add(1)
-                        .max(keep_copy.paths.len() as u64)
-                });
+            let keep_copy = &mut grp.copies[keep_idx];
+            if !keep_copy.paths.iter().any(|p| script::norm_path_cmp(p) == nrep) {
+                keep_copy.paths.push(rep_path);
+                keep_copy.paths.sort();
             }
+            keep_copy.nlinks = live_keep_nlinks.unwrap_or_else(|| {
+                keep_copy
+                    .nlinks
+                    .saturating_add(1)
+                    .max(keep_copy.paths.len() as u64)
+            });
+            grp.copies.retain(|c| !c.paths.is_empty());
 
             if grp.copies.len() >= 2 {
                 grp.copies.sort_by(|a, b| {
@@ -605,6 +646,16 @@ impl Default for HardlinkToolState {
             rev_error: None,
         }
     }
+}
+
+/// 判断底层文件标识 `(vol, idx)` 是否有效（排除 SMB/exFAT/FAT32/FUSE/Dokan 上常见的 `idx == 0` 占位值）。
+pub(crate) fn is_valid_file_identity(_vol: u64, idx: u64) -> bool {
+    idx != 0
+}
+
+/// 判断硬链接身份是否可信（要求有效物理索引 `idx != 0` 且硬链接计数 `nlinks >= 2`）。
+pub(crate) fn is_valid_hardlink_identity(vol: u64, idx: u64, nlinks: u64) -> bool {
+    is_valid_file_identity(vol, idx) && nlinks >= 2
 }
 
 /// 读取文件底层 `(volume/dev, file_index/ino, nlinks)`。
@@ -1112,6 +1163,9 @@ pub(crate) fn create_hardlink_checked(
     if !single_normal || has_illegal || clean_name.ends_with('.') {
         return Err(i18n::t("目标文件名只能是单个合法文件名，不能包含路径分隔符、.. 或非法字符").to_string());
     }
+    if cfg!(windows) && crate::script::is_win_reserved_name(clean_name) {
+        return Err(i18n::t("目标文件名是 Windows 保留设备名，请更换其他名称").to_string());
+    }
     let dst = dst_dir.join(clean_name);
     if dst.symlink_metadata().is_ok() || dst.exists() {
         return Err(crate::tf!("目标路径已存在文件：{}，为保护数据未覆写", dst.display()));
@@ -1137,19 +1191,104 @@ pub(crate) fn create_hardlink_checked(
 
 /// 安全删除硬链接路径：仅当底层文件仍有至少 2 个链接（删除后数据仍保留在其它链接）时才允许删除。
 pub(crate) fn delete_hardlink_safe(path: &Path) -> Result<u64, String> {
-    if is_symlink_path(path) || !path.is_file() {
-        return Err(crate::tf!("目标硬链接不存在或不是普通文件：{}", path.display()));
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FileDispositionInfo, GetFileInformationByHandle,
+            SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        struct FileHandleGuard(HANDLE);
+        impl Drop for FileHandleGuard {
+            fn drop(&mut self) {
+                if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            let e = std::io::Error::last_os_error();
+            return Err(crate::tf!("目标硬链接不存在或无法打开：{}（{}）", path.display(), e));
+        }
+        let guard = FileHandleGuard(h);
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(guard.0, &mut info) } == 0 {
+            return Err(i18n::t("无法校验文件链接计数，出于安全已取消删除").to_string());
+        }
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+            return Err(crate::tf!("目标硬链接不是普通文件或为符号链接/重解析点：{}", path.display()));
+        }
+        let vol = info.dwVolumeSerialNumber as u64;
+        let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        let nlinks = info.nNumberOfLinks as u64;
+        if !is_valid_file_identity(vol, idx) {
+            return Err(i18n::t("无法获取有效的文件底层索引，出于安全已取消删除").to_string());
+        }
+        if nlinks <= 1 {
+            return Err(i18n::t(
+                "安全拒绝删除：该文件当前链接数仅为 1（已是最后一份真实文件，删除会永久丢失数据）",
+            )
+            .to_string());
+        }
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                guard.0,
+                FileDispositionInfo,
+                &disp as *const FILE_DISPOSITION_INFO as *const std::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(crate::tf!("删除硬链接失败：{}", e));
+        }
+        drop(guard);
+        Ok(nlinks.saturating_sub(1))
     }
-    let (_, _, nlinks) =
-        file_identity_and_links(path).ok_or_else(|| i18n::t("无法校验文件链接计数，出于安全已取消删除").to_string())?;
-    if nlinks <= 1 {
-        return Err(i18n::t(
-            "安全拒绝删除：该文件当前链接数仅为 1（已是最后一份真实文件，删除会永久丢失数据）",
-        )
-        .to_string());
+    #[cfg(not(windows))]
+    {
+        if is_symlink_path(path) || !path.is_file() {
+            return Err(crate::tf!("目标硬链接不存在或不是普通文件：{}", path.display()));
+        }
+        let (vol, idx, nlinks) = file_identity_and_links(path)
+            .ok_or_else(|| i18n::t("无法校验文件链接计数，出于安全已取消删除").to_string())?;
+        if !is_valid_file_identity(vol, idx) {
+            return Err(i18n::t("无法获取有效的文件底层索引，出于安全已取消删除").to_string());
+        }
+        if nlinks <= 1 {
+            return Err(i18n::t(
+                "安全拒绝删除：该文件当前链接数仅为 1（已是最后一份真实文件，删除会永久丢失数据）",
+            )
+            .to_string());
+        }
+        std::fs::remove_file(path).map_err(|e| crate::tf!("删除硬链接失败：{}", e))?;
+        Ok(nlinks.saturating_sub(1))
     }
-    std::fs::remove_file(path).map_err(|e| crate::tf!("删除硬链接失败：{}", e))?;
-    Ok(nlinks.saturating_sub(1))
 }
 
 /// 删除一条硬链接后决定自动刷新的目标：
@@ -1254,7 +1393,10 @@ pub(crate) fn compare_two_files(
             (file_identity_and_links(path_a), file_identity_and_links(path_b))
         {
             let eff_links = la.max(lb);
-            if (va, ia) == (vb, ib) && eff_links >= 2 {
+            if (va, ia) == (vb, ib)
+                && is_valid_hardlink_identity(va, ia, eff_links)
+                && is_valid_hardlink_identity(vb, ib, eff_links)
+            {
                 return Ok(PairCompareReport {
                     path_a: pa_s,
                     path_b: pb_s,
@@ -1484,12 +1626,17 @@ pub(crate) fn scan_duplicate_files(
         let mut fallback_idx = 0u64;
         for p in paths {
             let s = p.display().to_string();
-            let (vol_idx, nlinks) = file_identity_and_links(&p)
-                .map(|(v, i, nl)| ((v, i), nl))
-                .unwrap_or_else(|| {
+            let (vol_idx, nlinks) = match file_identity_and_links(&p) {
+                Some((v, i, nl)) if is_valid_file_identity(v, i) => ((v, i), nl),
+                Some((_, _, nl)) => {
+                    fallback_idx += 1;
+                    ((u64::MAX, fallback_idx), nl)
+                }
+                None => {
                     fallback_idx += 1;
                     ((u64::MAX, fallback_idx), 1)
-                });
+                }
+            };
             let e = by_inode.entry(vol_idx).or_insert_with(|| DupPhysicalCopy {
                 vol_idx,
                 nlinks,
@@ -1698,21 +1845,29 @@ pub(crate) fn replace_duplicate_with_hardlink_with_progress(
     {
         return Err(i18n::t("源路径与目标路径相同，无需转换").to_string());
     }
-    let Some((va, ia, _)) = file_identity_and_links(keep_src) else {
+    let Some((va, ia, la)) = file_identity_and_links(keep_src) else {
         return Err(i18n::t("无法校验源文件底层索引，出于安全已取消替换").to_string());
     };
-    let Some((vb, ib, _)) = file_identity_and_links(replace_dst) else {
+    let Some((vb, ib, lb)) = file_identity_and_links(replace_dst) else {
         return Err(i18n::t("无法校验待替换文件底层索引，出于安全已取消替换").to_string());
     };
-    if (va, ia) == (vb, ib) {
-        return Err(i18n::t("这两个路径已经是硬链接了，无需重复转换").to_string());
+    if !is_valid_file_identity(va, ia) || !is_valid_file_identity(vb, ib) {
+        return Err(i18n::t("无法获取有效的文件底层索引，出于安全已取消替换").to_string());
     }
-    let sz_a = std::fs::metadata(keep_src)
-        .map_err(|e| crate::tf!("读取保留文件失败：{}", e))?
-        .len();
-    let sz_b = std::fs::metadata(replace_dst)
-        .map_err(|e| crate::tf!("读取待替换副本失败：{}", e))?
-        .len();
+    if (va, ia) == (vb, ib) {
+        if is_valid_hardlink_identity(va, ia, la.max(lb)) {
+            return Err(i18n::t("这两个路径已经是硬链接了，无需重复转换").to_string());
+        }
+        return Err(i18n::t("无法可靠校验两文件的底层索引，出于安全已取消替换").to_string());
+    }
+    let Some(pre_key_a) = file_digest_meta_key(keep_src) else {
+        return Err(i18n::t("无法读取保留文件元数据（大小/修改时间/索引），出于安全已取消替换").to_string());
+    };
+    let Some(pre_key_b) = file_digest_meta_key(replace_dst) else {
+        return Err(i18n::t("无法读取待替换副本元数据（大小/修改时间/索引），出于安全已取消替换").to_string());
+    };
+    let sz_a = pre_key_a.1;
+    let sz_b = pre_key_b.1;
     if sz_a != sz_b {
         return Err(i18n::t("安全拒绝替换：两文件字节大小不一致").to_string());
     }
@@ -1809,6 +1964,24 @@ pub(crate) fn replace_duplicate_with_hardlink_with_progress(
     if da.md5 != db.md5 || da.sha256 != db.sha256 {
         return Err(i18n::t("安全拒绝替换：文件内容校验不一致（MD5 / SHA-256 不匹配）").to_string());
     }
+    // 哈希完成后、执行破坏性切换前再次核验两文件的元数据与底层物理索引未被替换/修改
+    if is_symlink_path(keep_src) || is_symlink_path(replace_dst) {
+        return Err(i18n::t("安全拒绝替换：校验期间文件变为符号链接，已取消操作").to_string());
+    }
+    let post_key_a = file_digest_meta_key(keep_src);
+    let post_id_a = file_identity_and_links(keep_src);
+    if post_key_a.as_ref() != Some(&pre_key_a)
+        || !matches!(post_id_a, Some((v, i, _)) if (v, i) == (va, ia))
+    {
+        return Err(i18n::t("安全拒绝替换：校验期间保留文件发生变动，已取消操作").to_string());
+    }
+    let post_key_b = file_digest_meta_key(replace_dst);
+    let post_id_b = file_identity_and_links(replace_dst);
+    if post_key_b.as_ref() != Some(&pre_key_b)
+        || !matches!(post_id_b, Some((v, i, _)) if (v, i) == (vb, ib))
+    {
+        return Err(i18n::t("安全拒绝替换：校验期间待替换文件发生变动，已取消操作").to_string());
+    }
     let Some(dst_dir) = replace_dst.parent() else {
         return Err(i18n::t("无法解析目标文件所在目录").to_string());
     };
@@ -1844,10 +2017,36 @@ pub(crate) fn replace_duplicate_with_hardlink_with_progress(
         let _ = std::fs::remove_file(&tmp_link);
         return Err(crate::tf!("暂存待替换文件失败（已还原）：{}", e));
     }
+    let verify_tmp_bak = |bak: &Path| -> bool {
+        if is_symlink_path(bak) {
+            return false;
+        }
+        let bak_id = file_identity_and_links(bak);
+        let bak_key = file_digest_meta_key(bak);
+        matches!(bak_id, Some((v, i, _)) if (v, i) == (vb, ib))
+            && matches!(
+                bak_key,
+                Some((_, sz, mt, vi))
+                    if sz == pre_key_b.1 && mt == pre_key_b.2 && vi == pre_key_b.3
+            )
+    };
+    if !verify_tmp_bak(&tmp_bak) {
+        let _ = std::fs::remove_file(&tmp_link);
+        return Err(crate::tf!(
+            "安全拒绝替换：暂存备份 {} 的底层身份或元数据与校验时不一致，为避免覆盖并发变更已跳过回滚并保留备份未删除",
+            tmp_bak.display()
+        ));
+    }
     if let Err(e) = std::fs::rename(&tmp_link, replace_dst) {
         let _ = std::fs::rename(&tmp_bak, replace_dst);
         let _ = std::fs::remove_file(&tmp_link);
         return Err(crate::tf!("切换硬链接目标失败（已自动回滚原文件）：{}", e));
+    }
+    if !verify_tmp_bak(&tmp_bak) {
+        return Err(crate::tf!(
+            "已切换硬链接，但暂存备份 {} 的底层身份或元数据与校验时不一致，出于安全未删除该备份",
+            tmp_bak.display()
+        ));
     }
     // Windows 下杀毒软件/索引服务可能短暂占用刚重命名的备份文件，稍作重试减少误报
     let mut rm_err = None;
@@ -1867,7 +2066,7 @@ pub(crate) fn replace_duplicate_with_hardlink_with_progress(
     }
     if let Some(e) = rm_err {
         return Err(crate::tf!(
-            "已转为硬链接，但清理临时备份 {} 失败：{}",
+            "已转为硬链接，但清理临时备份 {}（.ai_launcher_bak_*.tmp 残留）失败，备份文件仍保留在原目录，请确认未被占用后手动删除：{}",
             tmp_bak.display(),
             e
         ));
@@ -1912,6 +2111,10 @@ impl App {
         path_a: PathBuf,
         path_b: PathBuf,
     ) {
+        if self.hardlink_tool.dup_dedupe_busy.load(Ordering::SeqCst) {
+            self.set_msg(i18n::t("正在执行硬链接去重，请等待完成后再比对"), false);
+            return;
+        }
         if self.hardlink_tool.dup_pair_busy.swap(true, Ordering::SeqCst) {
             self.set_msg(i18n::t("正在比对重复文件，请稍候…"), false);
             return;
@@ -1983,6 +2186,12 @@ impl App {
         keep_src: PathBuf,
         replace_dst: PathBuf,
     ) {
+        if self.hardlink_tool.dup_scan_busy.load(Ordering::SeqCst)
+            || self.hardlink_tool.dup_pair_busy.load(Ordering::SeqCst)
+        {
+            self.set_msg(i18n::t("正在执行扫描或比对，请等待完成后再转为硬链接"), false);
+            return;
+        }
         if self.hardlink_tool.dup_dedupe_busy.swap(true, Ordering::SeqCst) {
             self.set_msg(i18n::t("正在校验并转为硬链接，请稍候…"), false);
             return;
@@ -2023,7 +2232,9 @@ impl App {
             let already_linked = res.is_ok()
                 || matches!(
                     (file_identity_and_links(&keep_src), file_identity_and_links(&replace_dst)),
-                    (Some((va, ia, _)), Some((vb, ib, _))) if (va, ia) == (vb, ib)
+                    (Some((va, ia, la)), Some((vb, ib, lb)))
+                        if (va, ia) == (vb, ib)
+                            && is_valid_hardlink_identity(va, ia, la.max(lb))
                 );
             results
                 .lock()
@@ -2893,6 +3104,7 @@ impl App {
                     self.hardlink_tool.dup_path_b.clear();
                     self.hardlink_tool.dup_pair_report = None;
                     self.hardlink_tool.dup_pair_error = None;
+                    self.hardlink_tool.confirm_dedupe = None;
                 }
                 if pair_busy {
                     ui.spinner();
@@ -3001,7 +3213,7 @@ impl App {
                                     i18n::t("将 B 转为硬链接（保留 A，释放空间）")
                                 };
                                 if ui
-                                    .add_enabled_ui(!dedupe_busy, |ui| {
+                                    .add_enabled_ui(!dedupe_busy && !scan_busy && !pair_busy, |ui| {
                                         theme::small_icon_button(ui, icons::LINK_SIMPLE, lbl, confirming)
                                     })
                                     .inner
@@ -3418,7 +3630,7 @@ impl App {
                                                     i18n::t("转为硬链接")
                                                 };
                                                 if ui
-                                                    .add_enabled_ui(!dedupe_busy, |ui| {
+                                                    .add_enabled_ui(!dedupe_busy && !scan_busy && !pair_busy, |ui| {
                                                         theme::small_icon_button(
                                                             ui,
                                                             icons::LINK_SIMPLE,
@@ -4097,6 +4309,59 @@ mod tests {
             .expect("should keep directory target");
         assert_eq!(dir_next.0, vec![PathBuf::from(r"D:\Models")]);
         assert!(!dir_next.2);
+    }
+
+    #[test]
+    fn test_is_valid_hardlink_identity_checks_idx_and_nlinks() {
+        assert!(!is_valid_file_identity(1, 0));
+        assert!(is_valid_file_identity(1, 42));
+        assert!(!is_valid_hardlink_identity(1, 0, 2));
+        assert!(!is_valid_hardlink_identity(1, 0, 1));
+        assert!(!is_valid_hardlink_identity(1, 42, 0));
+        assert!(!is_valid_hardlink_identity(1, 42, 1));
+        assert!(is_valid_hardlink_identity(1, 42, 2));
+        assert!(is_valid_hardlink_identity(0, 42, 3));
+    }
+
+    #[test]
+    fn test_dup_report_apply_hardlink_conversion_keeps_group_when_keep_outside() {
+        let mut rep = DupScanReport {
+            target_label: "test".to_string(),
+            targets: vec![PathBuf::from("/tmp")],
+            scanned_files: 2,
+            min_bytes: 0,
+            dup_groups: vec![DupFileGroup {
+                file_size: 4096,
+                digests: Some(FileDigests {
+                    md5: "m1".to_string(),
+                    sha256: "s1".to_string(),
+                }),
+                copies: vec![
+                    DupPhysicalCopy {
+                        vol_idx: (1, 10),
+                        nlinks: 1,
+                        same_volume_as_first: true,
+                        paths: vec!["/scan/a.bin".to_string()],
+                    },
+                    DupPhysicalCopy {
+                        vol_idx: (1, 20),
+                        nlinks: 1,
+                        same_volume_as_first: true,
+                        paths: vec!["/scan/b.bin".to_string()],
+                    },
+                ],
+            }],
+            hardlink_only_groups: Vec::new(),
+        };
+
+        assert!(!rep.apply_hardlink_conversion("/outside/keep.bin", "/scan/b.bin"));
+        assert_eq!(rep.dup_groups.len(), 1);
+        assert_eq!(rep.dup_groups[0].copies.len(), 2);
+        assert!(rep.dup_groups[0]
+            .copies
+            .iter()
+            .any(|c| c.paths == vec!["/scan/b.bin".to_string()]));
+        assert!(rep.hardlink_only_groups.is_empty());
     }
 
     #[test]

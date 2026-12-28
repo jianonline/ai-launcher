@@ -53,14 +53,7 @@ fn normalized_path_key(p: &str) -> String {
     let resolved = std::fs::canonicalize(trimmed)
         .map(|c| c.display().to_string())
         .unwrap_or_else(|_| trimmed.to_string());
-    let mut cleaned = if let Some(unc) = resolved.strip_prefix(r"\\?\UNC\") {
-        format!("//{}", unc.replace('\\', "/"))
-    } else {
-        resolved
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&resolved)
-            .replace('\\', "/")
-    };
+    let mut cleaned = crate::script::strip_win_extended_prefix(&resolved).replace('\\', "/");
     let min_len = if cfg!(windows) { 3 } else { 1 };
     while cleaned.len() > min_len && cleaned.ends_with('/') {
         cleaned.pop();
@@ -177,7 +170,8 @@ pub(crate) fn probe_scanned_model_in_dirs(
     let comps = script::find_model_companions_in_dirs(&path_str, extra_dirs);
     let ple_gguf = comps.ple_gguf.unwrap_or_default();
     let ngram = comps.ngram.unwrap_or_default();
-    let mtp = comps.mtp.unwrap_or_default();
+    // ModelParams.mtp 是开关枚举（"on" | "off" | "auto"），绝不写入文件/目录路径
+    let mtp = String::new();
     let shard = if !is_strata_ext {
         if !ngram.is_empty() {
             ngram.clone()
@@ -191,12 +185,7 @@ pub(crate) fn probe_scanned_model_in_dirs(
     } else {
         String::new()
     };
-    let file_size = total_model_file_size_with_shards(
-        &path,
-        &std::collections::BTreeMap::new(),
-        &shard,
-        extra_dirs,
-    );
+    let file_size = total_model_file_size(&path);
     let arch = if is_strata_ext {
         String::new()
     } else {
@@ -696,11 +685,19 @@ impl App {
                 port += 1;
             }
             let mut mmproj = item.mmproj;
+            let mtp_enum = {
+                let t = item.mtp.trim().to_ascii_lowercase();
+                if matches!(t.as_str(), "on" | "off" | "auto") {
+                    t
+                } else {
+                    String::new()
+                }
+            };
             let mut params = if is_strata {
                 model_store::ModelParams {
                     ple_gguf: item.ple_gguf,
                     ngram: item.ngram,
-                    mtp: item.mtp,
+                    mtp: mtp_enum,
                     ..Default::default()
                 }
             } else {
@@ -797,13 +794,7 @@ impl App {
 /// 零磁盘 IO 的路径归一化键（供 UI 每帧统计共享伴随文件使用，避免 `canonicalize` 阻塞界面）。
 pub(super) fn fast_path_key(p: &str) -> String {
     let s = p.trim();
-    let mut cleaned = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        format!("//{}", unc.replace('\\', "/"))
-    } else {
-        s.strip_prefix(r"\\?\")
-            .unwrap_or(s)
-            .replace('\\', "/")
-    };
+    let mut cleaned = crate::script::strip_win_extended_prefix(s).replace('\\', "/");
     let min_len = if cfg!(windows) { 3 } else { 1 };
     while cleaned.len() > min_len && cleaned.ends_with('/') {
         cleaned.pop();
@@ -856,12 +847,17 @@ fn file_head_tail_fingerprint(p: &std::path::Path, size: u64) -> Option<FileFing
 }
 
 /// 读取文件底层物理标识（用于识别跨目录硬链接，避免把同一物理文件误报为重复副本）。
+/// 在 SMB/exFAT/FAT32/FUSE/Dokan 等文件系统上索引号可能恒为 0，此时返回 `None` 以防误合并无关文件。
 fn file_identity(p: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         let _ = p;
         use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino()))
+        let ino = meta.ino();
+        if ino == 0 {
+            return None;
+        }
+        Some((meta.dev(), ino))
     }
     #[cfg(windows)]
     {
@@ -874,6 +870,9 @@ fn file_identity(p: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, 
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0 {
             let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+            if index == 0 {
+                return None;
+            }
             Some((info.dwVolumeSerialNumber as u64, index))
         } else {
             None
@@ -886,7 +885,35 @@ fn file_identity(p: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, 
     }
 }
 
-/// 后台检测内容完全一致但路径不同的重复伴随文件组（按文件大小 + 首尾 64 KiB 指纹精确匹配，自动合并硬链接）。
+/// 流式计算文件完整 SHA-256（确认大小一致且读取期间未变动），防止头中尾采样碰撞误删不同文件。
+fn file_full_sha256(p: &std::path::Path, expected_size: u64) -> Option<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() != expected_size {
+        return None;
+    }
+    let mut hasher = crate::ui::panels::file_hash::Sha256Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                read_total = read_total.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if read_total != expected_size {
+        return None;
+    }
+    Some(hasher.finalize_hex())
+}
+
+/// 后台检测内容完全一致但路径不同的重复伴随文件组（按文件大小 -> 首中尾 64 KiB 采样 -> 全量 SHA-256 精确匹配，自动合并硬链接）。
 pub(crate) fn detect_duplicate_companions(
     entries: Vec<(&'static str, String, String)>,
 ) -> Vec<DuplicateCompanionGroup> {
@@ -951,33 +978,44 @@ pub(crate) fn detect_duplicate_companions(
                 by_fp.entry(fp).or_default().push(item);
             }
         }
-        for (_, mut dup_items) in by_fp {
-            if dup_items.len() < 2 {
+        for (_, fp_items) in by_fp {
+            if fp_items.len() < 2 {
                 continue;
             }
-            dup_items.sort_by(|a, b| {
-                b.2.len()
-                    .cmp(&a.2.len())
-                    .then_with(|| a.1.len().cmp(&b.1.len()))
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-            let kind = dup_items[0].0;
-            let mut paths = Vec::with_capacity(dup_items.len());
-            let mut models: Vec<String> = Vec::new();
-            for (_, p, ms) in dup_items {
-                paths.push(p);
-                for mn in ms {
-                    if !models.iter().any(|x| x == &mn) {
-                        models.push(mn);
-                    }
+            let mut by_sha: HashMap<String, Vec<UniqueEntry>> = HashMap::new();
+            for item in fp_items {
+                if let Some(sha) = file_full_sha256(std::path::Path::new(&item.1), size) {
+                    by_sha.entry(sha).or_default().push(item);
                 }
             }
-            groups.push(DuplicateCompanionGroup {
-                kind,
-                file_size: size,
-                paths,
-                models,
-            });
+            for (_, mut dup_items) in by_sha {
+                if dup_items.len() < 2 {
+                    continue;
+                }
+                dup_items.sort_by(|a, b| {
+                    b.2.len()
+                        .cmp(&a.2.len())
+                        .then_with(|| a.1.len().cmp(&b.1.len()))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                let kind = dup_items[0].0;
+                let mut paths = Vec::with_capacity(dup_items.len());
+                let mut models: Vec<String> = Vec::new();
+                for (_, p, ms) in dup_items {
+                    paths.push(p);
+                    for mn in ms {
+                        if !models.iter().any(|x| x == &mn) {
+                            models.push(mn);
+                        }
+                    }
+                }
+                groups.push(DuplicateCompanionGroup {
+                    kind,
+                    file_size: size,
+                    paths,
+                    models,
+                });
+            }
         }
     }
     groups.sort_by(|a, b| {
@@ -1130,21 +1168,14 @@ pub(super) fn rescan_model_companions_in_dirs(
                 cleared += 1;
             }
         }
+        // ModelParams.mtp 是开关枚举（"on" | "off" | "auto"），绝不写入 comps.mtp 路径
         let mtp_cur = entry.params.mtp.trim();
-        let mtp_is_path = !mtp_cur.is_empty()
-            && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "auto" | "on" | "off" | "none");
-        let mtp_missing = mtp_is_path && !std::path::Path::new(mtp_cur).exists();
-        if mtp_cur.is_empty() || mtp_missing {
-            if let Some(v) = comps.mtp {
-                invalidate_file_exists_cache(&entry.params.mtp);
-                invalidate_file_exists_cache(&v);
-                entry.params.mtp = v;
-                comp_linked += 1;
-            } else if mtp_missing {
-                invalidate_file_exists_cache(&entry.params.mtp);
-                entry.params.mtp.clear();
-                cleared += 1;
-            }
+        if !mtp_cur.is_empty()
+            && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "auto" | "on" | "off")
+        {
+            invalidate_file_exists_cache(&entry.params.mtp);
+            entry.params.mtp.clear();
+            cleared += 1;
         }
     } else {
         let sh_missing = !entry.params.shard.trim().is_empty()
@@ -1188,6 +1219,105 @@ mod scanner_regression_tests {
         assert!(is_secondary_gguf_shard(std::path::Path::new("Foo-00002-of-00004.gguf")));
         assert!(!is_secondary_gguf_shard(std::path::Path::new("Foo_00001_of_00004.gguf")));
         assert!(is_secondary_gguf_shard(std::path::Path::new("Foo_00002_of_00004.gguf")));
+    }
+
+    #[test]
+    fn test_scanner_does_not_assign_mtp_path_into_params() {
+        let root = std::env::temp_dir().join(format!(
+            "ai_launcher_scanner_mtp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mtp_dir = root.join("mtp");
+        std::fs::create_dir_all(&mtp_dir).unwrap();
+        let model_path = root.join("qwen4.strata");
+        std::fs::write(&model_path, b"dummy strata").unwrap();
+        std::fs::write(mtp_dir.join("mtp.bin"), b"dummy mtp").unwrap();
+
+        let extra_dirs = vec![root.display().to_string()];
+        let scanned = probe_scanned_model_in_dirs(model_path.clone(), &extra_dirs);
+        assert!(
+            scanned.mtp.is_empty(),
+            "probe_scanned_model_in_dirs 不应把 MTP 路径写入 ScannedModel.mtp，实际得到: {}",
+            scanned.mtp
+        );
+
+        let mut model = LlamaModel {
+            name: "MtpTest".into(),
+            path: model_path.display().to_string(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        rescan_model_companions_in_dirs(&mut model, &extra_dirs);
+        assert!(
+            model.params.mtp.is_empty(),
+            "rescan_model_companions_in_dirs 不应把 MTP 路径写入 params.mtp，实际得到: {}",
+            model.params.mtp
+        );
+
+        model.params.mtp = "auto".into();
+        rescan_model_companions_in_dirs(&mut model, &extra_dirs);
+        assert_eq!(model.params.mtp, "auto", "合法的 mtp=auto 必须保留");
+
+        model.params.mtp = mtp_dir.display().to_string();
+        let (_, cleared, _) = rescan_model_companions_in_dirs(&mut model, &extra_dirs);
+        assert!(model.params.mtp.is_empty(), "历史误写入的 MTP 路径应被清空");
+        assert!(cleared >= 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_detect_duplicate_companions_verifies_full_sha256() {
+        let root = std::env::temp_dir().join(format!(
+            "ai_launcher_dup_comp_sha256_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let size = 512 * 1024;
+        let data_a = vec![0x33u8; size];
+        let mut data_b = data_a.clone();
+        // 位于头部 64 KiB 与中部 64 KiB 采样区间之外的字节差异
+        data_b[96 * 1024] = 0x99;
+
+        let fa = root.join("mmproj-a.gguf");
+        let fb = root.join("mmproj-b.gguf");
+        let fc = root.join("mmproj-a-copy.gguf");
+        std::fs::write(&fa, &data_a).unwrap();
+        std::fs::write(&fb, &data_b).unwrap();
+        std::fs::write(&fc, &data_a).unwrap();
+
+        // 头/中/尾完全一致但内部 1 字节不同的两文件绝不能被归为重复组
+        let diff_groups = detect_duplicate_companions(vec![
+            ("视觉", fa.display().to_string(), "M1".to_string()),
+            ("视觉", fb.display().to_string(), "M2".to_string()),
+        ]);
+        assert!(
+            diff_groups.is_empty(),
+            "头/中/尾相同但内部字节不同的文件不应被判定为重复: {diff_groups:?}"
+        );
+
+        // 加入真正相同的第三份副本后，应仅将 fa 与 fc 分为 1 组，排除 fb
+        let mixed_groups = detect_duplicate_companions(vec![
+            ("视觉", fa.display().to_string(), "M1".to_string()),
+            ("视觉", fb.display().to_string(), "M2".to_string()),
+            ("视觉", fc.display().to_string(), "M3".to_string()),
+        ]);
+        assert_eq!(mixed_groups.len(), 1);
+        assert_eq!(mixed_groups[0].paths.len(), 2);
+        assert!(!mixed_groups[0].paths.iter().any(|p| p.contains("mmproj-b")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -98,16 +98,13 @@ pub(crate) fn draw_client_connect_card(
                     .replace(['\r', '\n'], "");
                 let key_clean = eff_key.replace(['\r', '\n'], "");
                 let cmd = if cfg!(target_os = "windows") {
-                    let esc_win_dq = |s: &str| {
-                        s.replace('\\', "\\\\")
-                            .replace('"', "\\\"")
-                            .replace('%', "%%")
-                    };
+                    // 交互式 PowerShell 单引号字面量：仅将 `'` 转义为 `''`，避免 `%%` 双写与 `\"`/元字符注入
+                    let esc_ps_sq = |s: &str| s.replace('\'', "''");
                     format!(
-                        "curl.exe \"{}\" -H \"Content-Type: application/json\" -H \"Authorization: Bearer {}\" -d \"{}\"",
-                        esc_win_dq(&url_ep),
-                        esc_win_dq(&key_clean),
-                        esc_win_dq(&payload),
+                        "curl.exe '{}' -H 'Content-Type: application/json' -H 'Authorization: Bearer {}' -d '{}'",
+                        esc_ps_sq(&url_ep),
+                        esc_ps_sq(&key_clean),
+                        esc_ps_sq(&payload),
                     )
                 } else {
                     let esc_sh_sq = |s: &str| s.replace('\'', "'\"'\"'");

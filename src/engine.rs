@@ -111,11 +111,12 @@ static ENGINE_JOB_STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 pub fn read_job_checked(prev: &Job) -> Job {
     let path = job_file();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
+    let raw = match std::fs::read(&path) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Job::default(),
         Err(_) => return prev.clone(),
     };
+    let text = String::from_utf8_lossy(&raw);
     let clean = text.trim_start_matches('\u{FEFF}');
     let Ok(v) = serde_json::from_str::<serde_json::Value>(clean) else {
         return prev.clone();
@@ -378,9 +379,16 @@ pub fn llama_cuda_runtime_ok_cached(dir: &str) -> bool {
         } else {
             let mut extra: Vec<PathBuf> = Vec::new();
             if let Ok(cp) = std::env::var("CUDA_PATH") {
-                let p = PathBuf::from(cp.trim()).join("bin");
-                if p.is_dir() {
-                    extra.push(p);
+                let cp = cp.trim();
+                if !cp.is_empty() {
+                    let bin = PathBuf::from(cp).join("bin");
+                    let x64 = bin.join("x64");
+                    if x64.is_dir() {
+                        extra.push(x64);
+                    }
+                    if bin.is_dir() {
+                        extra.push(bin);
+                    }
                 }
             }
             if let Ok(path_env) = std::env::var("PATH") {
@@ -626,9 +634,19 @@ fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
         .arg(script);
     let proxy = current_proxy();
     if proxy.is_empty() {
-        cmd.env_remove("AI_LAUNCHER_PROXY");
+        cmd.env_remove("AI_LAUNCHER_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
     } else {
-        cmd.env("AI_LAUNCHER_PROXY", proxy);
+        cmd.env("AI_LAUNCHER_PROXY", proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
     }
     let gh_token = current_github_token();
     if gh_token.is_empty() {
@@ -676,101 +694,267 @@ pub fn set_proxy(p: &str) {
     g.push_str(&v);
 }
 
-/// 通用的分块下载（每 1 MB 回一次进度）。有代理就走代理。
+/// Windows PowerShell 下载代理与 URL/ZIP 安全校验辅助函数。
+#[cfg(any(target_os = "windows", test))]
+fn ps_net_helpers() -> &'static str {
+    r#"
+$AllowedDownloadHosts = @(
+  'github.com',
+  'objects.githubusercontent.com',
+  'api.github.com',
+  'release-assets.githubusercontent.com'
+)
+function Test-AllowedDownloadUrl([string]$url) {
+  if ([string]::IsNullOrWhiteSpace($url)) { return $false }
+  if ($url -match '[\s\x00-\x1f\x7f]') { return $false }
+  try {
+    $u = [Uri]$url
+    if (-not $u.IsAbsoluteUri) { return $false }
+    if ($u.Scheme -ne 'https') { return $false }
+    if (-not [string]::IsNullOrEmpty($u.UserInfo)) { return $false }
+    if ($u.Port -ne 443) { return $false }
+    $h = $u.Host.ToLowerInvariant()
+    return ($AllowedDownloadHosts -contains $h)
+  } catch {
+    return $false
+  }
+}
+function Clear-InheritedProxyEnv {
+  foreach ($k in @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy')) {
+    Remove-Item -Path ('Env:' + $k) -ErrorAction SilentlyContinue
+  }
+}
+function Parse-LauncherProxy([string]$raw) {
+  if ($raw -match '^socks5h?://') {
+    throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'
+  }
+  $u = [Uri]$raw
+  $user = ''
+  $pass = ''
+  $hasCred = $false
+  if (-not [string]::IsNullOrEmpty($u.UserInfo)) {
+    $hasCred = $true
+    $idx = $u.UserInfo.IndexOf(':')
+    if ($idx -ge 0) {
+      $user = [Uri]::UnescapeDataString($u.UserInfo.Substring(0, $idx))
+      $pass = [Uri]::UnescapeDataString($u.UserInfo.Substring($idx + 1))
+    } else {
+      $user = [Uri]::UnescapeDataString($u.UserInfo)
+    }
+  }
+  $ub = New-Object System.UriBuilder($u)
+  $ub.UserName = ''
+  $ub.Password = ''
+  return @{ Uri = $ub.Uri; HasCred = $hasCred; User = $user; Pass = $pass }
+}
+function New-LauncherWebProxy([string]$raw) {
+  $info = Parse-LauncherProxy $raw
+  $wp = New-Object System.Net.WebProxy($info.Uri, $true)
+  if ($info.HasCred) {
+    $wp.Credentials = New-Object System.Net.NetworkCredential($info.User, $info.Pass)
+  }
+  return $wp
+}
+function Get-RestProxyParams {
+  $ht = @{}
+  if ($env:AI_LAUNCHER_PROXY) {
+    $info = Parse-LauncherProxy $env:AI_LAUNCHER_PROXY
+    $ht['Proxy'] = $info.Uri
+    if ($info.HasCred) {
+      $sec = if ($info.Pass.Length -gt 0) { ConvertTo-SecureString -String $info.Pass -AsPlainText -Force } else { New-Object System.Security.SecureString }
+      $ht['ProxyCredential'] = New-Object System.Management.Automation.PSCredential($info.User, $sec)
+    }
+  } else {
+    [System.Net.WebRequest]::DefaultWebProxy = $null
+  }
+  return $ht
+}
+function Test-ZipEntriesSafe([string]$zipPath) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $za = [IO.Compression.ZipFile]::OpenRead($zipPath)
+  try {
+    foreach ($e in $za.Entries) {
+      $n = [string]$e.FullName
+      if ([string]::IsNullOrEmpty($n)) { continue }
+      if ($n.StartsWith('/') -or $n.StartsWith('\') -or ($n -match '^[A-Za-z]:')) { return $false }
+      $parts = $n -split '[\\/]'
+      if ($parts -contains '..') { return $false }
+      $unixMode = ($e.ExternalAttributes -shr 16) -band 0xF000
+      if ($unixMode -eq 0xA000) { return $false }
+    }
+    return $true
+  } finally {
+    $za.Dispose()
+  }
+}
+"#
+}
+
+/// 通用的分块下载（每 1 MB 回一次进度，带 3 次重试与 45s 读超时）。有代理就走代理。
 #[cfg(any(target_os = "windows", test))]
 fn download_fn() -> &'static str {
     r#"
 function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [string]$ver) {
+  if (-not (Test-AllowedDownloadUrl $url)) {
+    throw ('非法的下载地址（仅允许 GitHub HTTPS）：' + $url)
+  }
   Add-Type -AssemblyName System.Net.Http
   [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-  $handler = New-Object System.Net.Http.HttpClientHandler
+  $proxyObj = $null
+  $useProxy = $false
   if ($env:AI_LAUNCHER_PROXY) {
-    if ($env:AI_LAUNCHER_PROXY -match '^socks5h?://') {
-      throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'
-    }
-    $handler.Proxy = New-Object System.Net.WebProxy($env:AI_LAUNCHER_PROXY, $true)
-    $handler.UseProxy = $true
+    $proxyObj = New-LauncherWebProxy $env:AI_LAUNCHER_PROXY
+    $useProxy = $true
   }
-  $client = New-Object System.Net.Http.HttpClient($handler)
-  $req = $null
-  $resp = $null
-  $src = $null
-  $fs = $null
-  try {
-    $client.Timeout = [TimeSpan]::FromHours(3)
-    # 断点续传：已存在半截文件时发 Range 请求从断点继续（416 = 仅在大小匹配时视为已完成，否则删坏文件重下）
-    $exist = 0
-    if ([IO.File]::Exists($out)) { $exist = (Get-Item -LiteralPath $out).Length }
-    if ($size -gt 0 -and $exist -gt $size) {
-      Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+  $maxAttempts = 3
+  $lastErr = $null
+  for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    $handler = $null
+    $client = $null
+    $req = $null
+    $resp = $null
+    $src = $null
+    $fs = $null
+    try {
+      $handler = New-Object System.Net.Http.HttpClientHandler
+      $handler.AllowAutoRedirect = $false
+      if ($useProxy) {
+        $handler.Proxy = $proxyObj
+        $handler.UseProxy = $true
+      } else {
+        $handler.UseProxy = $false
+      }
+      $client = New-Object System.Net.Http.HttpClient($handler)
+      $client.Timeout = [TimeSpan]::FromHours(3)
+      # 断点续传：已存在半截文件时发 Range 请求从断点继续（416 = 仅在大小匹配时视为已完成，否则删坏文件重下）
       $exist = 0
-    }
-    $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $url)
-    if ($exist -gt 0) { $req.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue($exist, $null) }
-    $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-    if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable) {
-      $resp.Dispose(); $resp = $null
-      $req.Dispose(); $req = $null
-      if ($size -gt 0 -and $exist -eq $size) { return }
-      Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
-      $exist = 0
-      $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $url)
-      $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-    }
-    $resp.EnsureSuccessStatusCode() | Out-Null
-    $resume = $resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent
-    if (-not $resume -and $exist -gt 0) { $exist = 0 }
-    if ($size -le 0 -and $resp.Content.Headers.ContentLength) { $size = [int64]$resp.Content.Headers.ContentLength + $exist }
-    $src = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-    if ($resume -and $exist -gt 0) {
-      $fs = New-Object IO.FileStream($out, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    } else {
-      $fs = [IO.File]::Create($out)
-    }
-    $buf = New-Object byte[] (1048576)
-    $got = $exist
-    $last = -10.0
-    $lastBytes = -1048576
-    $lastBeat = -999.0
-    $last_d = ''
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
-      $fs.Write($buf, 0, $n)
-      $got += $n
-      $pct = 0.0
-      $d = ''
-      if ($size -gt 0) {
-        $pct = [math]::Round($got * 100.0 / $size, 1)
-        if (($pct - $last) -ge 1.0) {
-          $d = ('{0:N0} / {1:N0} MB' -f ($got / 1MB), ($size / 1MB))
+      if ([IO.File]::Exists($out)) { $exist = (Get-Item -LiteralPath $out).Length }
+      if ($size -gt 0 -and $exist -gt $size) {
+        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+        $exist = 0
+      }
+      $curUri = [Uri]$url
+      for ($redir = 0; $redir -lt 10; $redir++) {
+        if (-not (Test-AllowedDownloadUrl $curUri.AbsoluteUri)) {
+          throw ('重定向目标不在允许的 GitHub HTTPS 域名内：' + $curUri.AbsoluteUri)
         }
-      } elseif (($got - $lastBytes) -ge 1048576) {
-        $d = ('{0:N0} MB' -f ($got / 1MB))
+        if ($req) { $req.Dispose(); $req = $null }
+        $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $curUri)
+        if ($exist -gt 0) { $req.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue($exist, $null) }
+        $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        $code = [int]$resp.StatusCode
+        if ($code -in @(301, 302, 303, 307, 308) -and $resp.Headers.Location) {
+          $nextUri = if ($resp.Headers.Location.IsAbsoluteUri) { $resp.Headers.Location } else { [Uri]::new($curUri, $resp.Headers.Location) }
+          $resp.Dispose(); $resp = $null
+          $curUri = $nextUri
+          continue
+        }
+        break
       }
-      if ($d -ne '') {
-        $last_d = $d
-        if ($size -gt 0) { $last = $pct } else { $lastBytes = $got }
+      if (-not $resp) { throw '重定向次数过多' }
+      if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable) {
+        $resp.Dispose(); $resp = $null
+        if ($req) { $req.Dispose(); $req = $null }
+        if ($size -gt 0 -and $exist -eq $size) { return }
+        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+        $exist = 0
+        $curUri = [Uri]$url
+        for ($redir = 0; $redir -lt 10; $redir++) {
+          if (-not (Test-AllowedDownloadUrl $curUri.AbsoluteUri)) {
+            throw ('重定向目标不在允许的 GitHub HTTPS 域名内：' + $curUri.AbsoluteUri)
+          }
+          if ($req) { $req.Dispose(); $req = $null }
+          $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $curUri)
+          $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+          $code = [int]$resp.StatusCode
+          if ($code -in @(301, 302, 303, 307, 308) -and $resp.Headers.Location) {
+            $nextUri = if ($resp.Headers.Location.IsAbsoluteUri) { $resp.Headers.Location } else { [Uri]::new($curUri, $resp.Headers.Location) }
+            $resp.Dispose(); $resp = $null
+            $curUri = $nextUri
+            continue
+          }
+          break
+        }
+        if (-not $resp) { throw '重定向次数过多' }
       }
-      # 即使进度未跨步也每 30 秒强制心跳一次：网络慢时 job 文件 mtime 若超 180 秒
-      # 不刷新，会被 read_job_checked 看门狗误判已死并放行第二个下载进程
-      $now = $sw.Elapsed.TotalSeconds
-      if (($d -ne '') -or (($now - $lastBeat) -ge 30.0)) {
-        SetProg $phase $pct $last_d $false $false $ver ''
-        $lastBeat = $now
+      $resp.EnsureSuccessStatusCode() | Out-Null
+      $resume = $resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent
+      if (-not $resume -and $exist -gt 0) { $exist = 0 }
+      if ($size -le 0 -and $resp.Content.Headers.ContentLength) { $size = [int64]$resp.Content.Headers.ContentLength + $exist }
+      $src = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+      if ($resume -and $exist -gt 0) {
+        $fs = New-Object IO.FileStream($out, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+      } else {
+        $fs = [IO.File]::Create($out)
       }
+      $buf = New-Object byte[] (1048576)
+      $got = $exist
+      $last = -10.0
+      $lastBytes = -1048576
+      $lastBeat = -999.0
+      $last_d = ''
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      while ($true) {
+        $cts = New-Object System.Threading.CancellationTokenSource(45000)
+        try {
+          $readTask = $src.ReadAsync($buf, 0, $buf.Length, $cts.Token)
+          if (-not $readTask.Wait(45000)) {
+            $cts.Cancel()
+            throw '下载连接超时（45 秒未收到数据）'
+          }
+          $n = $readTask.GetAwaiter().GetResult()
+        } finally {
+          $cts.Dispose()
+        }
+        if ($n -le 0) { break }
+        $fs.Write($buf, 0, $n)
+        $got += $n
+        $pct = 0.0
+        $d = ''
+        if ($size -gt 0) {
+          $pct = [math]::Round($got * 100.0 / $size, 1)
+          if (($pct - $last) -ge 1.0) {
+            $d = ('{0:N0} / {1:N0} MB' -f ($got / 1MB), ($size / 1MB))
+          }
+        } elseif (($got - $lastBytes) -ge 1048576) {
+          $d = ('{0:N0} MB' -f ($got / 1MB))
+        }
+        if ($d -ne '') {
+          $last_d = $d
+          if ($size -gt 0) { $last = $pct } else { $lastBytes = $got }
+        }
+        # 即使进度未跨步也每 30 秒强制心跳一次：网络慢时 job 文件 mtime 若超 180 秒
+        # 不刷新，会被 read_job_checked 看门狗误判已死并放行第二个下载进程
+        $now = $sw.Elapsed.TotalSeconds
+        if (($d -ne '') -or (($now - $lastBeat) -ge 30.0)) {
+          SetProg $phase $pct $last_d $false $false $ver ''
+          $lastBeat = $now
+        }
+      }
+      if ($size -gt 0 -and $got -ne $size) {
+        if ($fs) { $fs.Dispose(); $fs = $null }
+        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+        throw ("下载不完整：收到 $got / $size 字节")
+      }
+      return
+    } catch {
+      $lastErr = $_
+      if ($_.Exception.Message -match '允许的 GitHub HTTPS|非法的下载地址|SOCKS5') {
+        throw
+      }
+      if ($attempt -lt $maxAttempts) {
+        Start-Sleep -Seconds (2 * $attempt)
+      }
+    } finally {
+      if ($fs) { $fs.Dispose() }
+      if ($src) { $src.Dispose() }
+      if ($resp) { $resp.Dispose() }
+      if ($req) { $req.Dispose() }
+      if ($client) { $client.Dispose() }
+      if ($handler) { $handler.Dispose() }
     }
-    if ($size -gt 0 -and $got -ne $size) {
-      if ($fs) { $fs.Dispose(); $fs = $null }
-      Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
-      throw ("下载不完整：收到 $got / $size 字节")
-    }
-  } finally {
-    if ($fs) { $fs.Dispose() }
-    if ($src) { $src.Dispose() }
-    if ($resp) { $resp.Dispose() }
-    if ($req) { $req.Dispose() }
-    if ($client) { $client.Dispose() }
   }
+  throw $lastErr
 }
 "#
 }
@@ -793,7 +977,7 @@ pub fn spawn_llama_update() -> std::io::Result<()> {
             crate::i18n::t("已有引擎下载或安装任务正在运行"),
         ));
     }
-    write_initial_job("llama");
+    write_initial_job("llama")?;
     std::thread::spawn(move || {
         if let Err(e) = spawn_llama_update_worker() {
             write_failed_job("llama", &e.to_string());
@@ -863,18 +1047,17 @@ pub(crate) fn build_win_llama_update_script(
 $prog = {prog}
 $root = {root}
 $dlDir = Join-Path $root 'downloads'
-$HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
-{progress}{download}
+{net_helpers}{progress}{download}
+Clear-InheritedProxyEnv
+$HT = Get-RestProxyParams
 function Test-FileSha256([string]$path, [string]$digest, [string]$phase, [string]$tag) {{
-  if ($digest -match '^sha256:([0-9a-fA-F]{{64}})$') {{
-    SetProg $phase 100 '正在校验 sha256' $false $false $tag ''
-    $wantHash = $Matches[1].ToLower()
-    $gotHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
-    if ($gotHash -ne $wantHash) {{
-      return $false
-    }}
+  if ($digest -notmatch '^(?:sha256:)?([0-9a-fA-F]{{64}})$') {{
+    return $false
   }}
-  return $true
+  SetProg $phase 100 '正在校验 sha256' $false $false $tag ''
+  $wantHash = $Matches[1].ToLower()
+  $gotHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
+  return ($gotHash -eq $wantHash)
 }}
 try {{
   New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
@@ -900,16 +1083,29 @@ try {{
     if (Test-LlamaBackup $bak) {{ $restore = $bak }} elseif (Test-LlamaBackup $rotTmp) {{ $restore = $rotTmp }}
     if ($restore) {{
       if (Test-Path -LiteralPath $dst) {{ Remove-Item -LiteralPath $dst -Recurse -Force }}
+      if (Test-Path -LiteralPath $dst) {{ throw ('无法清理损坏的目录：' + $dst + '，请先关闭占用进程') }}
       Move-Item -LiteralPath $restore -Destination $dst -Force
     }}
   }}
   if (Test-LlamaInstall $dst) {{
     if (Test-LlamaBackup $rotTmp) {{
-      if (Test-Path -LiteralPath $prev1) {{
-        if (Test-Path -LiteralPath $prev2) {{ Remove-Item -LiteralPath $prev2 -Recurse -Force -ErrorAction SilentlyContinue }}
-        Move-Item -LiteralPath $prev1 -Destination $prev2 -Force
+      try {{
+        if (Test-Path -LiteralPath $prev1) {{
+          if (Test-Path -LiteralPath $prev2) {{ Remove-Item -LiteralPath $prev2 -Recurse -Force -ErrorAction SilentlyContinue }}
+          if (-not (Test-Path -LiteralPath $prev2)) {{
+            Move-Item -LiteralPath $prev1 -Destination $prev2 -Force
+          }} else {{
+            Write-Warning ('无法删除旧槽位 ' + $prev2 + '，跳过历史版本轮转')
+          }}
+        }}
+        if (-not (Test-Path -LiteralPath $prev1)) {{
+          Move-Item -LiteralPath $rotTmp -Destination $prev1 -Force
+        }} else {{
+          Write-Warning ('旧槽位 ' + $prev1 + ' 仍存在，跳过历史版本轮转')
+        }}
+      }} catch {{
+        Write-Warning ('恢复历史版本轮转失败：' + $_.Exception.Message)
       }}
-      Move-Item -LiteralPath $rotTmp -Destination $prev1 -Force
     }}
     if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }}
   }}
@@ -951,11 +1147,12 @@ try {{
     }}
   }}
   if (-not $ok) {{
+    if (-not (Test-AllowedDownloadUrl $pick.url)) {{ throw ('非法的 llama.cpp 下载地址：' + $pick.url) }}
     SetProg '下载' 0 $pick.name $false $false $pick.tag ''
     Get-File $pick.url $zip $pick.size '下载' $pick.tag
     if (-not (Test-FileSha256 $zip $pick.digest '校验' $pick.tag)) {{
       Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
-      throw ('sha256 不匹配：' + $pick.name)
+      throw ('sha256 校验失败：' + $pick.name)
     }}
   }}
   $cudartPick = $null
@@ -987,11 +1184,12 @@ try {{
         }}
       }}
       if (-not $rtOk) {{
+        if (-not (Test-AllowedDownloadUrl $cudartPick.url)) {{ throw ('非法的 CUDA 运行库下载地址：' + $cudartPick.url) }}
         SetProg '下载 CUDA 运行库' 0 $cudartPick.name $false $false $pick.tag ''
         Get-File $cudartPick.url $cudartZip $cudartPick.size '下载 CUDA 运行库' $pick.tag
         if (-not (Test-FileSha256 $cudartZip $cudartPick.digest '校验 CUDA 运行库' $pick.tag)) {{
           Remove-Item -LiteralPath $cudartZip -Force -ErrorAction SilentlyContinue
-          throw ('CUDA 运行库 sha256 不匹配：' + $cudartPick.name)
+          throw ('CUDA 运行库 sha256 校验失败：' + $cudartPick.name)
         }}
       }}
     }}
@@ -1000,6 +1198,7 @@ try {{
   $tmp = Join-Path $root ('_tmp-' + $pick.tag)
   if (Test-Path -LiteralPath $tmp) {{ Remove-Item -LiteralPath $tmp -Recurse -Force }}
   try {{
+    if (-not (Test-ZipEntriesSafe $zip)) {{ throw ('压缩包包含不安全路径或符号链接：' + $pick.name) }}
     Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
   }} catch {{
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
@@ -1016,6 +1215,7 @@ try {{
     $rtTmp = Join-Path $tmp '_cudart'
     if (Test-Path -LiteralPath $rtTmp) {{ Remove-Item -LiteralPath $rtTmp -Recurse -Force }}
     try {{
+      if (-not (Test-ZipEntriesSafe $cudartZip)) {{ throw ('CUDA 运行库压缩包包含不安全路径或符号链接：' + $cudartPick.name) }}
       Expand-Archive -LiteralPath $cudartZip -DestinationPath $rtTmp -Force
     }} catch {{
       Remove-Item -LiteralPath $cudartZip -Force -ErrorAction SilentlyContinue
@@ -1032,6 +1232,7 @@ try {{
   if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }}
   if (Test-Path -LiteralPath $rotTmp) {{ Remove-Item -LiteralPath $rotTmp -Recurse -Force -ErrorAction SilentlyContinue }}
   if ($sameTag -and (Test-Path -LiteralPath $dst)) {{
+    if (Test-Path -LiteralPath $bak) {{ throw ('无法清理旧备份目录：' + $bak + '，请先关闭占用进程') }}
     Move-Item -LiteralPath $dst -Destination $bak -Force
     try {{
       New-Item -ItemType Directory -Force -Path $dst | Out-Null
@@ -1040,27 +1241,50 @@ try {{
       if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }}
     }} catch {{
       Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
-      if (Test-Path -LiteralPath $bak) {{ Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue }}
+      if ((Test-Path -LiteralPath $bak) -and (-not (Test-Path -LiteralPath $dst))) {{
+        Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue
+      }}
       throw
     }}
   }} else {{
     $hadLatest = Test-Path -LiteralPath $dst
-    if ($hadLatest) {{ Move-Item -LiteralPath $dst -Destination $rotTmp -Force }}
+    if ($hadLatest) {{
+      if (Test-Path -LiteralPath $rotTmp) {{ throw ('无法清理临时轮转目录：' + $rotTmp + '，请先关闭占用进程') }}
+      Move-Item -LiteralPath $dst -Destination $rotTmp -Force
+    }}
+    $installed = $false
     try {{
       New-Item -ItemType Directory -Force -Path $dst | Out-Null
       Get-ChildItem -LiteralPath $srcDir -Force | Move-Item -Destination $dst -Force
       [IO.File]::WriteAllText((Join-Path $dst 'version.txt'), $pick.tag, (New-Object System.Text.UTF8Encoding($false)))
-      if ($hadLatest -and (Test-Path -LiteralPath $rotTmp)) {{
+      $installed = $true
+    }} catch {{
+      if (-not $installed) {{
+        Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
+        if ($hadLatest -and (Test-Path -LiteralPath $rotTmp) -and (-not (Test-Path -LiteralPath $dst))) {{
+          Move-Item -LiteralPath $rotTmp -Destination $dst -Force -ErrorAction SilentlyContinue
+        }}
+      }}
+      throw
+    }}
+    if ($installed -and $hadLatest -and (Test-Path -LiteralPath $rotTmp)) {{
+      try {{
         if (Test-Path -LiteralPath $prev1) {{
           if (Test-Path -LiteralPath $prev2) {{ Remove-Item -LiteralPath $prev2 -Recurse -Force -ErrorAction SilentlyContinue }}
-          Move-Item -LiteralPath $prev1 -Destination $prev2 -Force
+          if (-not (Test-Path -LiteralPath $prev2)) {{
+            Move-Item -LiteralPath $prev1 -Destination $prev2 -Force
+          }} else {{
+            Write-Warning ('无法删除旧槽位 ' + $prev2 + '，跳过历史版本轮转')
+          }}
         }}
-        Move-Item -LiteralPath $rotTmp -Destination $prev1 -Force
+        if (-not (Test-Path -LiteralPath $prev1)) {{
+          Move-Item -LiteralPath $rotTmp -Destination $prev1 -Force
+        }} else {{
+          Write-Warning ('旧槽位 ' + $prev1 + ' 仍存在，跳过历史版本轮转')
+        }}
+      }} catch {{
+        Write-Warning ('历史版本轮转失败，已保留新版 latest：' + $_.Exception.Message)
       }}
-    }} catch {{
-      Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
-      if ($hadLatest -and (Test-Path -LiteralPath $rotTmp)) {{ Move-Item -LiteralPath $rotTmp -Destination $dst -Force -ErrorAction SilentlyContinue }}
-      throw
     }}
   }}
   Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
@@ -1086,6 +1310,7 @@ try {{
         root = root,
         check_msg = check_msg,
         pats_ps = pats_ps,
+        net_helpers = ps_net_helpers(),
         progress = progress_fn("llama"),
         download = download_fn()
     )
@@ -1291,7 +1516,7 @@ fi
 set_prog true "检查更新" 5 {check_msg} false false "" ""
 
 if [ -n "${{AI_LAUNCHER_GH_TOKEN:-}}" ]; then
-  printf 'header = "Authorization: Bearer %s"\n' "$AI_LAUNCHER_GH_TOKEN" | curl -fsSL --connect-timeout 15 --max-time 45 \
+  printf 'header = "Authorization: Bearer %s"\n' "$AI_LAUNCHER_GH_TOKEN" | curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 45 \
     -H "User-Agent: ai-launcher" --config - \
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20" \
     -o "$relf" 2>"$errf" || {{
@@ -1300,7 +1525,7 @@ if [ -n "${{AI_LAUNCHER_GH_TOKEN:-}}" ]; then
       fail "$msg"
     }}
 else
-  curl -fsSL --connect-timeout 15 --max-time 45 \
+  curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 45 \
     -H "User-Agent: ai-launcher" \
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20" \
     -o "$relf" 2>"$errf" || {{
@@ -1311,7 +1536,17 @@ else
 fi
 
 pick="$(python3 - "$relf" "$pats_raw" <<'PY'
-import fnmatch, json, re, sys
+import fnmatch, json, re, sys, urllib.parse
+ALLOWED = {{'github.com', 'objects.githubusercontent.com', 'api.github.com', 'release-assets.githubusercontent.com'}}
+def allowed_url(u):
+    if not isinstance(u, str) or not u or any(c.isspace() or ord(c) < 0x20 for c in u):
+        return False
+    p = urllib.parse.urlparse(u)
+    if p.scheme.lower() != 'https' or p.username is not None or p.password is not None:
+        return False
+    if p.port not in (None, 443):
+        return False
+    return (p.hostname or '').lower() in ALLOWED
 with open(sys.argv[1], 'r', encoding='utf-8') as f:
     rels = json.load(f)
 pats = [p.strip() for p in sys.argv[2].splitlines() if p.strip()]
@@ -1327,8 +1562,9 @@ for r in rels:
             name = a.get('name') or ''
             if '/' in name or '\\' in name or '..' in name:
                 continue
-            if fnmatch.fnmatch(name, pat):
-                print(f"{{tag}}\t{{name}}\t{{a.get('browser_download_url','')}}\t{{int(a.get('size') or 0)}}\t{{a.get('digest') or ''}}")
+            dl_url = a.get('browser_download_url') or ''
+            if fnmatch.fnmatch(name, pat) and allowed_url(dl_url):
+                print(f"{{tag}}\t{{name}}\t{{dl_url}}\t{{int(a.get('size') or 0)}}\t{{a.get('digest') or ''}}")
                 sys.exit(0)
 PY
 )"
@@ -1342,28 +1578,55 @@ size="$(printf '%s' "$pick" | cut -f 4)"
 digest="$(printf '%s' "$pick" | cut -f 5)"
 archive="$root/downloads/$name"
 
-want_hash="$(printf '%s' "$digest" | tr 'A-F' 'a-f' | sed 's/^sha256://')"
+want_hash="$(printf '%s' "$digest" | tr -d '[:space:]' | tr 'A-F' 'a-f' | sed 's/^sha256://')"
 case "$want_hash" in *[!0-9a-f]*) want_hash="" ;; esac
 got_hash=""
 verify_archive_hash() {{
   got_hash=""
-  if [ "${{#want_hash}}" = "64" ]; then
-    set_prog true "校验" 100 "正在校验 sha256" false false "$tag" ""
-    if command -v shasum >/dev/null 2>&1; then
-      got_hash="$(shasum -a 256 -- "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
-      [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
-    elif command -v sha256sum >/dev/null 2>&1; then
-      got_hash="$(sha256sum -- "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
-      [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
-    else
-      got_hash="$(python3 -c 'import hashlib,sys; h=hashlib.sha256();
+  [ "${{#want_hash}}" = "64" ] || return 1
+  set_prog true "校验" 100 "正在校验 sha256" false false "$tag" ""
+  if command -v shasum >/dev/null 2>&1; then
+    got_hash="$(shasum -a 256 -- "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+    [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
+  elif command -v sha256sum >/dev/null 2>&1; then
+    got_hash="$(sha256sum -- "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+    [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
+  else
+    got_hash="$(python3 -c 'import hashlib,sys; h=hashlib.sha256();
 with open(sys.argv[1],"rb") as f:
  for b in iter(lambda: f.read(1048576), b""): h.update(b)
 print(h.hexdigest())' "$archive" 2>/dev/null | tr 'A-F' 'a-f')"
-      [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
-    fi
+    [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
   fi
   return 0
+}}
+
+validate_archive_entries() {{
+  python3 - "$1" <<'PY'
+import sys, tarfile, zipfile
+path = sys.argv[1]
+def bad_name(n):
+    if not n:
+        return False
+    if n.startswith(('/', '\\')) or (len(n) >= 2 and n[1] == ':' and n[0].isalpha()):
+        return True
+    parts = n.replace('\\', '/').split('/')
+    return '..' in parts
+if path.endswith(('.tar.gz', '.tgz')):
+    with tarfile.open(path, 'r:gz') as tf:
+        for m in tf.getmembers():
+            if bad_name(m.name) or m.issym() or m.islnk():
+                sys.exit(1)
+elif path.endswith('.zip'):
+    with zipfile.ZipFile(path, 'r') as zf:
+        for info in zf.infolist():
+            if bad_name(info.filename):
+                sys.exit(1)
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                sys.exit(1)
+else:
+    sys.exit(1)
+PY
 }}
 
 need_dl=1
@@ -1403,7 +1666,7 @@ if [ "$need_dl" = "1" ]; then
     done
   ) &
   hb_pid=$!
-  if ! curl -fsSL --connect-timeout 15 --max-time 1800 -o "$archive" -- "$url" 2>"$errf"; then
+  if ! curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 1800 -o "$archive" -- "$url" 2>"$errf"; then
     rm -f "$archive"
     msg="$(tail -n 3 "$errf" 2>/dev/null | tr '\r\n' '  ')"
     [ -n "$msg" ] || msg="下载 $name 失败"
@@ -1423,7 +1686,7 @@ if [ "$need_dl" = "1" ]; then
   fi
   if ! verify_archive_hash; then
     rm -f "$archive"
-    fail "sha256 不匹配：$got_hash"
+    fail "sha256 校验失败（缺失、格式异常或不匹配）：$got_hash"
   fi
 fi
 
@@ -1431,6 +1694,11 @@ set_prog true "解压" 100 "正在展开压缩包" false false "$tag" ""
 tmpdir="$root/_tmp-$tag"
 rm -rf "$tmpdir"
 mkdir -p "$tmpdir"
+if ! validate_archive_entries "$archive" 2>"$errf"; then
+  rm -f "$archive"
+  rm -rf "$tmpdir"
+  fail "压缩包包含不安全路径或符号链接：$name"
+fi
 case "$name" in
   *.tar.gz|*.tgz)
     if ! tar -xzf "$archive" -C "$tmpdir" 2>"$errf"; then
@@ -1469,8 +1737,12 @@ old_tag=""
 if [ -f "$dst/version.txt" ]; then
   old_tag="$(tr -d '\r\n' < "$dst/version.txt" 2>/dev/null || true)"
 fi
-rm -rf "$bak" "$rot_tmp"
+rm -rf "$bak" "$rot_tmp" 2>/dev/null || true
 if [ -n "$old_tag" ] && [ "$old_tag" = "$tag" ] && [ -d "$dst" ]; then
+  if [ -e "$bak" ] || [ -L "$bak" ]; then
+    rm -rf "$tmpdir" 2>/dev/null || true
+    fail "无法清理旧备份目录 $bak"
+  fi
   if ! mv -f "$dst" "$bak"; then
     rm -rf "$tmpdir" 2>/dev/null || true
     fail "备份旧版本目录 $dst 失败"
@@ -1480,13 +1752,17 @@ if [ -n "$old_tag" ] && [ "$old_tag" = "$tag" ] && [ -d "$dst" ]; then
     rm -rf "$bak" 2>/dev/null || true
   else
     rm -rf "$dst" 2>/dev/null || true
-    mv -f "$bak" "$dst" 2>/dev/null || true
+    [ ! -e "$dst" ] && mv -f "$bak" "$dst" 2>/dev/null || true
     rm -rf "$tmpdir" 2>/dev/null || true
     fail "移动解压目录到 $dst 失败"
   fi
 else
   had_latest=0
   if [ -d "$dst" ]; then
+    if [ -e "$rot_tmp" ] || [ -L "$rot_tmp" ]; then
+      rm -rf "$tmpdir" 2>/dev/null || true
+      fail "无法清理临时轮转目录 $rot_tmp"
+    fi
     if mv -f "$dst" "$rot_tmp"; then
       had_latest=1
     else
@@ -1499,13 +1775,21 @@ else
     if [ "$had_latest" = "1" ] && [ -d "$rot_tmp" ]; then
       if [ -d "$prev1" ]; then
         rm -rf "$prev2" 2>/dev/null || true
-        mv -f "$prev1" "$prev2" 2>/dev/null || true
+        if [ ! -e "$prev2" ] && [ ! -L "$prev2" ]; then
+          mv -f "$prev1" "$prev2" 2>/dev/null || printf 'warning: 无法将 %s 轮转到 %s\n' "$prev1" "$prev2" >&2
+        else
+          printf 'warning: 无法删除旧槽位 %s，跳过历史版本轮转\n' "$prev2" >&2
+        fi
       fi
-      mv -f "$rot_tmp" "$prev1" 2>/dev/null || true
+      if [ ! -e "$prev1" ] && [ ! -L "$prev1" ]; then
+        mv -f "$rot_tmp" "$prev1" 2>/dev/null || printf 'warning: 无法将 %s 轮转到 %s\n' "$rot_tmp" "$prev1" >&2
+      else
+        printf 'warning: 旧槽位 %s 仍存在，跳过历史版本轮转\n' "$prev1" >&2
+      fi
     fi
   else
     rm -rf "$dst" 2>/dev/null || true
-    [ "$had_latest" = "1" ] && mv -f "$rot_tmp" "$dst" 2>/dev/null || true
+    [ "$had_latest" = "1" ] && [ ! -e "$dst" ] && mv -f "$rot_tmp" "$dst" 2>/dev/null || true
     rm -rf "$tmpdir" 2>/dev/null || true
     fail "移动解压目录到 $dst 失败"
   fi
@@ -1548,9 +1832,9 @@ fn write_failed_job(kind: &str, detail: &str) {
 }
 
 /// 写一份初始运行态进度，防止 PowerShell 冷启动期间 UI 轮询读到空文件把按钮重新解锁。
-fn write_initial_job(kind: &str) {
+fn write_initial_job(kind: &str) -> std::io::Result<()> {
     let dir = appdata_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
     let init = serde_json::json!({
         "running": true,
         "kind": kind,
@@ -1562,9 +1846,9 @@ fn write_initial_job(kind: &str) {
         "version": "",
         "new_path": "",
     });
-    if let Ok(text) = serde_json::to_string(&init) {
-        let _ = crate::config::atomic_write(&job_file(), text.as_bytes());
-    }
+    let text = serde_json::to_string(&init)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    crate::config::atomic_write(&job_file(), text.as_bytes())
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -1631,14 +1915,31 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 
 set_prog true "检查更新" 10 "正在下载 Strata 官方安装脚本 (install.sh)…" false false "" ""
-if ! curl -fsSL --connect-timeout 15 --max-time 120 \
+if ! curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 \
   "https://github.com/Niko1221/Strata/releases/latest/download/install.sh" \
   -o "$installer" 2>"$errf"; then
   msg="$(tail -n 3 "$errf" 2>/dev/null | tr '\r\n' '  ')"
   [ -n "$msg" ] || msg="下载 Strata install.sh 失败，请检查网络或代理设置"
   fail "$msg"
 fi
+if [ ! -s "$installer" ]; then
+  fail "下载的 Strata 安装脚本为空"
+fi
+head_low="$(head -c 256 "$installer" 2>/dev/null | tr -d '\r\n' | sed 's/^[[:space:]]*//' | tr 'A-Z' 'a-z')"
+case "$head_low" in
+  '<!doctype html'*|'<html'*|'<head'*|'<body'*|'<?xml'*)
+    fail "下载的 Strata 安装脚本为 HTML/XML 错误页，已拒绝执行"
+    ;;
+esac
 chmod +x "$installer" 2>/dev/null || true
+
+utf8_trunc_120() {{
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys; s=sys.stdin.buffer.read().decode("utf-8","replace"); sys.stdout.write(s[:120])' 2>/dev/null
+  else
+    awk '{{ print substr($0, 1, 120) }}' 2>/dev/null | head -n 1
+  fi
+}}
 
 set_prog true "安装" 35 "正在运行 Strata 官方安装程序（首次将下载运行环境，请耐心等待）…" false false "" ""
 (
@@ -1646,7 +1947,7 @@ set_prog true "安装" 35 "正在运行 Strata 官方安装程序（首次将下
   while true; do
     sleep 8
     if [ "$pct" -lt 90 ]; then pct=$((pct + 5)); fi
-    last="$(tail -n 1 "$logf" 2>/dev/null | tr '\r\n' '  ' | cut -c 1-120)"
+    last="$(tail -n 1 "$logf" 2>/dev/null | tr '\r\n' '  ' | utf8_trunc_120)"
     [ -n "$last" ] || last="正在下载并安装 Strata 组件…"
     set_prog true "安装" "$pct" "$last" false false "" ""
   done
@@ -1725,6 +2026,8 @@ fn run_unix_script(script: &PathBuf) -> std::io::Result<()> {
     if !proxy.is_empty() {
         cmd.env_remove("ALL_PROXY")
             .env_remove("all_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .env("HTTPS_PROXY", &proxy)
             .env("https_proxy", &proxy)
             .env("HTTP_PROXY", &proxy)
@@ -1732,6 +2035,8 @@ fn run_unix_script(script: &PathBuf) -> std::io::Result<()> {
     } else {
         cmd.env_remove("ALL_PROXY")
             .env_remove("all_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .env_remove("HTTPS_PROXY")
             .env_remove("https_proxy")
             .env_remove("HTTP_PROXY")
@@ -1778,24 +2083,24 @@ pub fn spawn_strata_install() -> std::io::Result<()> {
             r#"$ErrorActionPreference = 'Stop'
 $prog = {prog}
 $root = {root}
-$HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
-{progress}{download}
+{net_helpers}{progress}{download}
+Clear-InheritedProxyEnv
+$HT = Get-RestProxyParams
 try {{
   New-Item -ItemType Directory -Force -Path $root | Out-Null
   [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-  if ($env:AI_LAUNCHER_PROXY -and ($env:AI_LAUNCHER_PROXY -match '^socks5h?://')) {{
-    throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'
-  }}
   SetProg '检查更新' 0 '正在读取 Strata 最新版本信息' $false $false '' ''
   $j = Invoke-RestMethod -Uri 'https://github.com/Niko1221/Strata/releases/latest/download/latest.json' -TimeoutSec 40 @HT
   $p = $j.platforms.'windows-x86_64'
   if (-not $p) {{ throw 'Strata 没有提供 Windows 安装包' }}
   $ver = ([string]$j.version).Trim()
   if ([string]::IsNullOrWhiteSpace($ver) -or ($ver -notmatch '^[A-Za-z0-9._-]+$') -or ($ver -eq '.') -or ($ver -eq '..')) {{ throw 'Strata 发布清单版本号异常' }}
+  if (-not (Test-AllowedDownloadUrl $p.url)) {{ throw ('非法的 Strata 下载地址：' + $p.url) }}
   $exe = Join-Path $root ('Strata-' + $ver + '-windows-x64-setup.exe')
   $size = [int64]$p.size
-  $wantHash = if ($p.sha256) {{ ([string]$p.sha256).ToLower() }} else {{ '' }}
-  if ([string]::IsNullOrEmpty($wantHash)) {{ throw 'Strata 发布清单缺少 sha256 校验值' }}
+  $rawDigest = if ($p.sha256) {{ ([string]$p.sha256).Trim().ToLower() }} else {{ '' }}
+  if ($rawDigest -notmatch '^(?:sha256:)?([0-9a-f]{{64}})$') {{ throw 'Strata 发布清单缺少有效 sha256 校验值' }}
+  $wantHash = $Matches[1]
   $ok = $false
   if (($size -gt 0) -and (Test-Path -LiteralPath $exe) -and ((Get-Item -LiteralPath $exe).Length -eq $size)) {{
     SetProg '校验' 100 '正在校验缓存安装包 sha256' $false $false $ver ''
@@ -1831,11 +2136,12 @@ try {{
 "#,
             prog = prog,
             root = root,
+            net_helpers = ps_net_helpers(),
             progress = progress_fn("strata"),
             download = download_fn()
         );
         let script = write_script("engine-strata.ps1", &body)?;
-        write_initial_job("strata");
+        write_initial_job("strata")?;
         if let Err(e) = run_hidden(&script) {
             clear_job();
             return Err(e);
@@ -1846,7 +2152,7 @@ try {{
     {
         let body = build_unix_strata_install_script(&job_file().to_string_lossy());
         let script = write_unix_script("engine-strata.sh", &body)?;
-        write_initial_job("strata");
+        write_initial_job("strata")?;
         if let Err(e) = run_unix_script(&script) {
             clear_job();
             return Err(e);
@@ -2137,6 +2443,25 @@ mod tests {
         assert!(ps.contains("($pick.size -gt 0)"));
         assert!(ps.contains("($cudartPick.size -gt 0)"));
         assert!(ps.contains("$sameTag = (-not [string]::IsNullOrEmpty($oldTag)) -and ($oldTag -eq $pick.tag)\n  if (Test-Path -LiteralPath $bak)"));
+        assert!(ps.contains("if (Test-Path -LiteralPath $bak) { throw ('无法清理旧备份目录：'"));
+        assert!(ps.contains("if (Test-Path -LiteralPath $rotTmp) { throw ('无法清理临时轮转目录：'"));
+        // 历史槽位轮转必须在提交 $installed = $true 后的独立 try/catch 内，绝不能触发 $dst 回滚
+        let installed_pos = ps.find("$installed = $true").unwrap();
+        let catch_pos = installed_pos + ps[installed_pos..].find("} catch {").unwrap();
+        let rotate_pos = ps.find("if ($installed -and $hadLatest -and (Test-Path -LiteralPath $rotTmp))").unwrap();
+        assert!(rotate_pos > catch_pos, "rotation must be outside install rollback catch");
+        assert!(ps.contains("if (-not (Test-Path -LiteralPath $prev2))"));
+        assert!(ps.contains("if (-not (Test-Path -LiteralPath $prev1))"));
+
+        let sh = build_unix_llama_update_script(
+            "/tmp/job.json",
+            "/tmp/llamacpp",
+            &["llama-b*-bin-macos-arm64.tar.gz"],
+            "macOS",
+        );
+        assert!(sh.contains("[ ! -e \"$prev2\" ] && [ ! -L \"$prev2\" ]"));
+        assert!(sh.contains("[ ! -e \"$prev1\" ] && [ ! -L \"$prev1\" ]"));
+        assert!(sh.contains("warning: 无法删除旧槽位"));
     }
 
     #[test]
@@ -2174,5 +2499,45 @@ mod tests {
         std::fs::write(td.join("version.txt"), "\u{FEFF}b8500\r\n").unwrap();
         assert_eq!(read_version_txt(&td).as_deref(), Some("b8500"));
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn fail_closed_sha256_and_https_hardening_in_generated_scripts() {
+        let ps = build_win_llama_update_script(
+            r"C:\job.json",
+            r"D:\llamacpp",
+            "@('llama-b*-bin-win-cpu-x64.zip')",
+            "CPU",
+        );
+        assert!(ps.contains("if ($digest -notmatch '^(?:sha256:)?([0-9a-fA-F]{64})$') {\n    return $false\n  }"));
+        assert!(ps.contains("Test-AllowedDownloadUrl"));
+        assert!(ps.contains("Test-ZipEntriesSafe"));
+        assert!(ps.contains("New-LauncherWebProxy"));
+        assert!(ps.contains("NetworkCredential"));
+        assert!(ps.contains("$handler.UseProxy = $false"));
+        assert!(ps.contains("[System.Net.WebRequest]::DefaultWebProxy = $null"));
+        assert!(ps.contains("ReadAsync"));
+        assert!(ps.contains("CancellationTokenSource(45000)"));
+
+        let sh_llama = build_unix_llama_update_script(
+            "/tmp/job.json",
+            "/tmp/llamacpp",
+            &["llama-b*-bin-ubuntu-x64.tar.gz"],
+            "Linux CPU",
+        );
+        assert!(sh_llama.contains("[ \"${#want_hash}\" = \"64\" ] || return 1"));
+        assert!(sh_llama.contains("validate_archive_entries"));
+        assert_eq!(
+            sh_llama.matches("--proto =https --proto-redir =https").count(),
+            3,
+            "all 3 curl invocations in unix llama script must enforce HTTPS"
+        );
+        assert!(sh_llama.contains("release-assets.githubusercontent.com"));
+
+        let sh_strata = build_unix_strata_install_script("/tmp/job.json");
+        assert!(sh_strata.contains("--proto =https --proto-redir =https"));
+        assert!(sh_strata.contains("utf8_trunc_120"));
+        assert!(!sh_strata.contains("cut -c 1-120"));
+        assert!(sh_strata.contains("HTML/XML"));
     }
 }

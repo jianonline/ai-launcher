@@ -37,17 +37,21 @@ pub(crate) fn has_win_cmd_meta(s: &str) -> bool {
 /// `cmd /c` 见到两个及以上双引号时会剥掉最外层首尾引号，因此把整条 `"batch" "arg1" ...`
 /// 再套一层外层引号，确保含空格、逗号、分号、等号的批处理路径与参数都不会被拆坏；
 /// 同时对带引号参数的末尾反斜杠进行成对转义，避免转发 `%*` 给原生程序时 `\"` 吃掉闭合引号。
+///
+/// 安全约束：`cmd.exe` 在双引号内依然会展开 `%VAR%`（以及未禁用延迟展开时的 `!VAR!`），
+/// 且 `/c` 命令行上无法可靠转义 `%`（实测 `%%` 会折叠为 `%` 后再展开）。因此这里把
+/// `%` / `!` / 控制字符统一清理为空格，作为调用方 `has_win_cmd_meta` 校验之外的最后一道防线。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn format_win_cmd_batch_arg<S: AsRef<str>>(batch: &str, args: &[S]) -> String {
     let quote = |s: &str| {
-        let sanitized = s.replace(['\r', '\n', '\0'], " ");
+        let sanitized = s.replace(['\r', '\n', '\0', '%', '!'], " ");
         let escaped = sanitized.replace('"', "\"\"");
         if escaped.is_empty()
             || escaped.chars().any(|c| {
                 c.is_whitespace()
                     || matches!(
                         c,
-                        '&' | '|' | '^' | '<' | '>' | '(' | ')' | ',' | ';' | '=' | '%' | '!' | '"'
+                        '&' | '|' | '^' | '<' | '>' | '(' | ')' | ',' | ';' | '=' | '"'
                     )
             })
         {
@@ -61,7 +65,7 @@ pub(crate) fn format_win_cmd_batch_arg<S: AsRef<str>>(batch: &str, args: &[S]) -
             escaped
         }
     };
-    let clean_batch = batch.replace(['\r', '\n', '\0'], "");
+    let clean_batch = batch.replace(['\r', '\n', '\0', '%', '!'], " ");
     let clean_batch = clean_batch.trim();
     let mut inner = format!("\"{}\"", clean_batch.replace('"', "\"\""));
     for a in args {
@@ -72,11 +76,14 @@ pub(crate) fn format_win_cmd_batch_arg<S: AsRef<str>>(batch: &str, args: &[S]) -
 }
 
 /// 构造 Windows 上安全执行 `.cmd` / `.bat` 的无黑框 `Command`（通过 `raw_arg` 绕过 Rust 自动转义与 `cmd /c` 剥引号冲突）。
+/// `/d` 禁用 AutoRun，`/v:off` 禁用延迟展开，防止 `!VAR!` 注入。
 #[cfg(target_os = "windows")]
 pub fn win_cmd_batch<S: AsRef<str>>(batch: &str, args: &[S]) -> Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = hidden(sys_tool("cmd"));
-    cmd.raw_arg("/c")
+    cmd.raw_arg("/d")
+        .raw_arg("/v:off")
+        .raw_arg("/c")
         .raw_arg(format_win_cmd_batch_arg(batch, args));
     cmd
 }
@@ -184,6 +191,18 @@ mod proc_tests {
         assert!(!has_win_cmd_meta(r"E:\My Models\Qwen4.gguf"));
     }
 
+    #[test]
+    fn test_format_win_cmd_batch_arg_neutralizes_percent_and_bang() {
+        let s = format_win_cmd_batch_arg(
+            r"C:\Program Files\Strata\strata.cmd",
+            &["--api-key", "sk-%MYVAR%-!MYVAR!", "100%"],
+        );
+        assert!(!s.contains('%'), "cmd /c 无法安全传递字面 %，实际: {s}");
+        assert!(!s.contains('!'), "cmd /c 可能展开 !VAR!，实际: {s}");
+        assert!(s.contains("sk- MYVAR - MYVAR "), "实际: {s}");
+        assert!(s.contains("100 "), "实际: {s}");
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn test_win_cmd_batch_executes_spaced_dir_and_spaced_arg() {
@@ -199,5 +218,23 @@ mod proc_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(out.status.success(), "cmd /c 应成功退出，stderr={}", String::from_utf8_lossy(&out.stderr));
         assert!(stdout.contains(r"ARG=E:\My Models\Q4.gguf"), "实际输出：{}", stdout);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_win_cmd_batch_does_not_expand_env_in_args() {
+        let dir = std::env::temp_dir().join(format!("ai launcher meta {}", std::process::id()));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let bat = dir.join("meta test.cmd");
+        std::fs::write(&bat, "@echo off\r\necho ARG=%~1\r\n").unwrap();
+        let mut cmd = super::win_cmd_batch(&bat.to_string_lossy(), &["a%PATH%b!PATH!"]);
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert!(!stdout.contains("C:\\"), "环境变量不应被展开：{}", stdout);
+        assert!(stdout.contains("a PATH b PATH "), "实际输出：{}", stdout);
     }
 }

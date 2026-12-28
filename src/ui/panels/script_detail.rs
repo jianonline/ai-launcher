@@ -709,8 +709,33 @@ impl App {
                                         }
                                         if let Some((rk, _)) = self.quick_chat_result.as_mut() {
                                             if *rk == old_qkey {
-                                                *rk = new_qkey;
+                                                *rk = new_qkey.clone();
                                             }
+                                        }
+                                        let mut chat_migrated = false;
+                                        for sess in &mut self.chat_store.sessions {
+                                            if sess.model_key == old_qkey {
+                                                sess.model_key = new_qkey.clone();
+                                                chat_migrated = true;
+                                            }
+                                        }
+                                        if chat_migrated {
+                                            let _ = self.chat_store.save();
+                                        }
+                                        if self.chat_ui.filter_model_key.as_deref()
+                                            == Some(old_qkey.as_str())
+                                        {
+                                            self.chat_ui.filter_model_key = Some(new_qkey.clone());
+                                        }
+                                        if self.chat_ui.draft_model_key.as_deref()
+                                            == Some(old_qkey.as_str())
+                                        {
+                                            self.chat_ui.draft_model_key = Some(new_qkey.clone());
+                                        }
+                                        if self.chat_ui.last_auto_model_key.as_deref()
+                                            == Some(old_qkey.as_str())
+                                        {
+                                            self.chat_ui.last_auto_model_key = Some(new_qkey);
                                         }
                                         self.edit_key = None;
                                         self.edit_script_port_key = None;

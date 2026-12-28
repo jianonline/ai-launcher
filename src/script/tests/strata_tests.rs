@@ -307,6 +307,7 @@ fn test_strata_modern_params_launch_and_config() {
 
     // 脚本回写往返
     let script = "@echo off\r\n\"%STRATA%\" launch --model qwen4 --context 128k\r\n";
+    // Strata 0.2.44 CLI 已无 --set lazy-load=1，apply_strata_tune 不会再写出该参数
     let sp = StrataTuneParams {
         context: "128k".to_string(),
         gpu: "0,1".to_string(),
@@ -317,8 +318,13 @@ fn test_strata_modern_params_launch_and_config() {
         ..Default::default()
     };
     let written = apply_strata_tune(script, &sp);
+    assert!(!written.contains("--set lazy-load=1"), "{written}");
     let reparsed = StrataTuneParams::from_content(&written);
-    assert_eq!(reparsed, sp);
+    let expected = StrataTuneParams {
+        lazy_load: false,
+        ..sp
+    };
+    assert_eq!(reparsed, expected);
 }
 
 #[test]

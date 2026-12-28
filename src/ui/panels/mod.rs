@@ -278,6 +278,7 @@ impl eframe::App for App {
 
 
         self.consume_bg_results(ctx);
+        self.sync_router_pause();
 
         let th = theme::Theme::from_ctx(ctx);
         self.settings_menu_toggled = false;
@@ -988,6 +989,14 @@ impl App {
                     let files: Vec<std::path::PathBuf> =
                         raw_dropped.iter().filter(|p| p.is_file()).cloned().collect();
                     if !dirs.is_empty() {
+                        if self
+                            .hardlink_tool
+                            .dup_scan_busy
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            self.set_msg(i18n::t("正在扫描重复文件，请稍候…"), false);
+                            return;
+                        }
                         let first_s = dirs[0].display().to_string();
                         self.hardlink_tool.dup_scan_dir = first_s.clone();
                         let label = if dirs.len() == 1 {
@@ -997,10 +1006,26 @@ impl App {
                         };
                         self.spawn_dup_dir_scan(ctx, dirs, label);
                     } else if files.len() >= 2 {
+                        if self
+                            .hardlink_tool
+                            .dup_pair_busy
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            self.set_msg(i18n::t("正在比对重复文件，请稍候…"), false);
+                            return;
+                        }
                         self.hardlink_tool.dup_path_a = files[0].display().to_string();
                         self.hardlink_tool.dup_path_b = files[1].display().to_string();
                         self.spawn_dup_pair_compare(ctx, files[0].clone(), files[1].clone());
                     } else if let Some(f) = files.into_iter().next() {
+                        if self
+                            .hardlink_tool
+                            .dup_pair_busy
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            self.set_msg(i18n::t("正在比对重复文件，请稍候…"), false);
+                            return;
+                        }
                         if self.hardlink_tool.dup_path_a.trim().is_empty()
                             || !self.hardlink_tool.dup_path_b.trim().is_empty()
                         {
@@ -1012,6 +1037,14 @@ impl App {
                             self.spawn_dup_pair_compare(ctx, a, f);
                         }
                     }
+                    return;
+                }
+                if self
+                    .hardlink_tool
+                    .busy
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.set_msg(i18n::t("正在查询硬链接，请稍候…"), false);
                     return;
                 }
                 if let Some(first) = raw_dropped.first().cloned() {
@@ -1101,17 +1134,23 @@ impl App {
                 || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                 || self.bench_running
                 || self.engine_job.running;
-            let mut imported_strata: Vec<std::path::PathBuf> = Vec::new();
+            let mut last_strata: Option<(std::path::PathBuf, bool, String)> = None;
             let mut imported_scripts: Vec<(std::path::PathBuf, String)> = Vec::new();
             let mut strata_err: Option<String> = None;
             if mut_busy && (!strata_jsons.is_empty() || !script_files.is_empty()) {
                 strata_err = Some(i18n::t("正在执行调优、压测或切换操作，请稍候再导入配置或脚本").to_string());
             } else {
                 for jp in strata_jsons {
-                    if !self.import_or_jump_strata_json(&jp, Tab::Tune) {
-                        strata_err = Some(self.message.clone());
-                    } else if let Some(SelectedItem::Script(p)) = &self.selected {
-                        imported_strata.push(p.clone());
+                    match self.import_or_jump_strata_json(&jp, Tab::Tune) {
+                        actions::StrataImportResult::Imported(p) => {
+                            last_strata = Some((p, false, self.message.clone()));
+                        }
+                        actions::StrataImportResult::Jumped(p) => {
+                            last_strata = Some((p, true, self.message.clone()));
+                        }
+                        actions::StrataImportResult::Failed => {
+                            strata_err = Some(self.message.clone());
+                        }
                     }
                 }
                 for sp in script_files {
@@ -1124,7 +1163,8 @@ impl App {
                     }
                 }
             }
-            if let Some(last) = imported_strata.last().cloned() {
+            let has_strata = last_strata.is_some();
+            if let Some((last, is_jumped, strata_msg)) = last_strata {
                 let fname = last
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1135,7 +1175,13 @@ impl App {
                 self.strata_meta_path = None;
                 self.strata_params_num = None;
                 self.strata_cfg_path = None;
-                self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
+                self.detail_strata_cfg_key = None;
+                let msg = if is_jumped || !strata_msg.is_empty() {
+                    strata_msg
+                } else {
+                    crate::tf!("已导入 Strata 配置：{}", fname)
+                };
+                self.set_msg(msg, false);
             } else if let Some((last, msg)) = imported_scripts.last().cloned() {
                 self.selected = Some(SelectedItem::Script(last));
                 self.tab = Tab::Detail;
@@ -1146,17 +1192,21 @@ impl App {
                 self.refresh_selected_log();
                 self.set_msg(msg, false);
             }
-            if !other_paths.is_empty() {
+            let has_other = !other_paths.is_empty();
+            if has_other {
                 self.spawn_import_scan(ctx, other_paths, false);
-            } else if !has_image && imported_strata.is_empty() && imported_scripts.is_empty() {
-                if let Some(e) = strata_err {
-                    self.set_msg(e, true);
-                } else {
-                    self.set_msg(
-                        i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）、Strata 配置 (.json) 及启动脚本 (.bat/.sh)"),
-                        true,
-                    );
-                }
+            }
+            if let Some(e) = strata_err {
+                self.set_msg(e, true);
+            } else if !has_other
+                && !has_image
+                && !has_strata
+                && imported_scripts.is_empty()
+            {
+                self.set_msg(
+                    i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）、Strata 配置 (.json) 及启动脚本 (.bat/.sh)"),
+                    true,
+                );
             }
         }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {

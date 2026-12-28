@@ -47,7 +47,21 @@ impl App {
                 let width_bucket = (avail_w / 4.0).round() as i32;
                 let lang_code = i18n::current_code();
                 let height_cache_id = egui::Id::new("library_card_heights_v3");
-                type CardSig = (bool, bool, usize, bool, bool, bool);
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                struct CardSig {
+                    file_exists: bool,
+                    comps_nonempty: bool,
+                    tags_len: usize,
+                    tags_digest: u64,
+                    has_mmproj: bool,
+                    has_shards: bool,
+                    shards_missing: usize,
+                    shards_shared: usize,
+                    active_state: u8,
+                    note_len: usize,
+                    note_newlines: usize,
+                    identity_digest: u64,
+                }
                 type CardHeightMap = std::collections::HashMap<String, (CardSig, f32)>;
                 type CardHeightCache = (i32, bool, String, CardHeightMap);
                 let mut cached_heights: CardHeightMap = ui.ctx().data_mut(|d| {
@@ -90,14 +104,47 @@ impl App {
                     } else {
                         None
                     };
-                    let card_sig = (
+                    let (mrunning, mloading, mport) = self.model_state(m);
+                    let mlaunching = self.launching.contains(&format!("m:{}", m.name));
+                    let mactive = mrunning || mloading || mlaunching;
+                    let (shards_missing, shards_shared) = resolved_shards
+                        .as_ref()
+                        .map(|st| (st.missing.len(), (st.manual + st.reused) as usize))
+                        .unwrap_or((0, 0));
+                    let tags_digest = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        m.tags.hash(&mut h);
+                        h.finish()
+                    };
+                    let identity_digest = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        m.name.hash(&mut h);
+                        m.path.hash(&mut h);
+                        h.finish()
+                    };
+                    let active_state = if mrunning {
+                        2
+                    } else if mloading || mlaunching {
+                        1
+                    } else {
+                        0
+                    };
+                    let card_sig = CardSig {
                         file_exists,
                         comps_nonempty,
-                        m.tags.len(),
-                        !m.mmproj.trim().is_empty(),
-                        resolved_shards.is_some(),
-                        !m.note.trim().is_empty(),
-                    );
+                        tags_len: m.tags.len(),
+                        tags_digest,
+                        has_mmproj: !m.mmproj.trim().is_empty(),
+                        has_shards: resolved_shards.is_some(),
+                        shards_missing,
+                        shards_shared,
+                        active_state,
+                        note_len: m.note.len(),
+                        note_newlines: m.note.matches('\n').count(),
+                        identity_digest,
+                    };
                     shown += 1;
                     let y = ui.cursor().top() - origin_y;
                     if let Some(&(prev_sig, cached_h)) = cached_heights.get(&m.name) {
@@ -112,9 +159,6 @@ impl App {
                         }
                     }
 
-                    let (mrunning, mloading, mport) = self.model_state(m);
-                    let mlaunching = self.launching.contains(&format!("m:{}", m.name));
-                    let mactive = mrunning || mloading || mlaunching;
                     let dark = ui.visuals().dark_mode;
                     let card_border = if mrunning {
                         egui::Color32::from_rgba_unmultiplied(52, 211, 153, if dark { 140 } else { 180 })

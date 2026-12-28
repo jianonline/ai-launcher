@@ -472,6 +472,116 @@ pub(crate) fn is_script_comment(line: &str) -> bool {
         || low.starts_with("rem\t")
 }
 
+/// 判断未加引号的 flag 取值末尾是否紧贴续行符（`^` 或非 Windows 路径的 `\`）。
+fn trailing_continuation_char(val: &str) -> Option<char> {
+    let is_quoted = (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+        || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2);
+    if is_quoted || val.len() < 2 {
+        return None;
+    }
+    if val.ends_with('^') {
+        return Some('^');
+    }
+    if let Some(stem) = val.strip_suffix('\\') {
+        let is_win_root = stem.len() == 2
+            && stem.as_bytes()[0].is_ascii_alphabetic()
+            && stem.as_bytes()[1] == b':';
+        if !is_win_root && !stem.contains('\\') {
+            return Some('\\');
+        }
+    }
+    None
+}
+
+/// 未知 Strata shape 时保留各家族合法 `effort` 档位并集（off/none/low/medium/high/xhigh/max）。
+pub(crate) fn normalize_strata_effort_union(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => "off",
+        "none" => "none",
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "",
+    }
+    .to_string()
+}
+
+fn parse_strata_cmd_lines(content: &str) -> Vec<Vec<String>> {
+    let mut non_comment_lines: Vec<Vec<String>> = Vec::new();
+    let mut cur_toks: Vec<String> = Vec::new();
+    for raw_line in content.lines() {
+        if is_script_comment(raw_line) {
+            if !cur_toks.is_empty() {
+                non_comment_lines.push(std::mem::take(&mut cur_toks));
+            }
+            continue;
+        }
+        let mut toks = split_cmd_tokens(raw_line);
+        let continues = toks.last().is_some_and(|t| t == "^" || t == "\\");
+        if continues {
+            toks.pop();
+        }
+        cur_toks.extend(toks);
+        if !continues && !cur_toks.is_empty() {
+            non_comment_lines.push(std::mem::take(&mut cur_toks));
+        }
+    }
+    if !cur_toks.is_empty() {
+        non_comment_lines.push(cur_toks);
+    }
+    non_comment_lines
+}
+
+fn extract_strata_script_shape_from_lines(lines: &[Vec<String>], content: &str) -> String {
+    let get_val = |flag: &str| -> Option<String> {
+        let eq_prefix = format!("{}=", flag);
+        for toks in lines {
+            for (i, tok) in toks.iter().enumerate() {
+                let cand = if let Some(v) = tok.strip_prefix(&eq_prefix) {
+                    v.trim_matches('"').trim_matches('\'')
+                } else if tok == flag {
+                    toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+                } else {
+                    continue;
+                };
+                if !cand.is_empty()
+                    && !cand.starts_with('%')
+                    && !cand.starts_with('^')
+                    && !cand.starts_with('-')
+                {
+                    return Some(cand.to_string());
+                }
+            }
+        }
+        None
+    };
+    let model_path = get_val("--model").or_else(|| get_val("--native"));
+    let family = get_val("--family").unwrap_or_default();
+    if let Some(mp) = model_path {
+        if let Some(si) = identify_strata_series_from_fields(&family, "", "", &mp) {
+            if !si.shape.is_empty() {
+                return si.shape;
+            }
+        }
+        if !family.is_empty() {
+            if let Some(si) = identify_strata_series_from_fields(&family, "", "", "") {
+                return si.shape;
+            }
+        }
+        return String::new();
+    }
+    let fallback_name = content
+        .lines()
+        .filter(|l| !is_script_comment(l))
+        .collect::<Vec<_>>()
+        .join(" ");
+    identify_strata_series_from_fields(&family, "", &fallback_name, "")
+        .map(|si| si.shape)
+        .unwrap_or_default()
+}
+
 /// 在非注释行上替换指定参数及其取值（兼容别名、前导边界与 `$` 字面量 `NoExpand`）。
 /// 正则预先在循环外编译一次，避免对每行 × 每个别名重复编译。
 fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (String, bool) {
@@ -528,8 +638,15 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
                                 .and_then(|r| r.chars().next())
                                 .is_some_and(|c| c.is_ascii_digit());
                         let is_cont = !sep.contains('=') && (next_val == "^" || next_val == "\\");
+                        let at_eol = cur[full.end()..].trim().is_empty();
+                        let has_attached_cont = !is_next_flag
+                            && !is_cont
+                            && at_eol
+                            && trailing_continuation_char(next_val).is_some();
                         let end = if sep.is_empty() || is_next_flag || is_cont {
                             flag_m.end()
+                        } else if has_attached_cont {
+                            full.end() - 1
                         } else {
                             full.end()
                         };
@@ -579,9 +696,9 @@ fn is_var_assign_line(line: &str) -> bool {
 }
 
 /// 把参数片段追加到命令行末尾（引号感知地保留行尾续行符 `^` / `\`、后台符 `&` 与输出重定向）。
-fn append_snippet_to_cmd_line(line: &str, snippet: &str) -> String {
+fn append_snippet_to_cmd_line(line: &str, snippet: &str, is_bat: bool) -> String {
     let trimmed = line.trim_end();
-    let (body, suffix) = super::comfy::split_cmd_trailing_suffix(trimmed);
+    let (body, suffix) = super::comfy::split_cmd_trailing_suffix(trimmed, is_bat);
     if suffix.is_empty() {
         format!("{} {}", body.trim_end(), snippet)
     } else {
@@ -621,7 +738,8 @@ fn insert_llama_flag(content: &str, snippet: &str) -> String {
         });
     let mut lines = raw_lines;
     if let Some(idx) = target_idx {
-        lines[idx] = append_snippet_to_cmd_line(&lines[idx], snippet);
+        let is_bat = super::comfy::looks_like_bat_script(content);
+        lines[idx] = append_snippet_to_cmd_line(&lines[idx], snippet, is_bat);
     }
     let mut out = lines.join(nl);
     if trailing_nl {
@@ -981,28 +1099,7 @@ pub struct StrataTuneParams {
 impl StrataTuneParams {
     pub fn from_content(content: &str) -> Self {
         // 合并行尾续行符（cmd `^` / bash `\`），避免参数名与取值分行时漏读
-        let mut non_comment_lines: Vec<Vec<String>> = Vec::new();
-        let mut cur_toks: Vec<String> = Vec::new();
-        for raw_line in content.lines() {
-            if is_script_comment(raw_line) {
-                if !cur_toks.is_empty() {
-                    non_comment_lines.push(std::mem::take(&mut cur_toks));
-                }
-                continue;
-            }
-            let mut toks = split_cmd_tokens(raw_line);
-            let continues = toks.last().is_some_and(|t| t == "^" || t == "\\");
-            if continues {
-                toks.pop();
-            }
-            cur_toks.extend(toks);
-            if !continues && !cur_toks.is_empty() {
-                non_comment_lines.push(std::mem::take(&mut cur_toks));
-            }
-        }
-        if !cur_toks.is_empty() {
-            non_comment_lines.push(cur_toks);
-        }
+        let non_comment_lines = parse_strata_cmd_lines(content);
         let get_val = |flag: &str| -> String {
             let eq_prefix = format!("{}=", flag);
             for toks in &non_comment_lines {
@@ -1062,7 +1159,11 @@ impl StrataTuneParams {
         };
         let idle_unload = {
             let v = get_set("idle-unload");
-            if !v.is_empty() { v } else { get_val("--idle-unload") }
+            let raw = if !v.is_empty() { v } else { get_val("--idle-unload") };
+            match raw.trim().parse::<u64>() {
+                Ok(secs) => secs.div_ceil(60).to_string(),
+                Err(_) => raw,
+            }
         };
         let kv_resident = {
             let v = get_set("kv-resident");
@@ -1076,7 +1177,12 @@ impl StrataTuneParams {
         let qwen4_route = String::new();
         let ram_keep_gib = get_set("STRATA_RAM_KEEP_GIB");
         let thinking = get_val("--thinking").to_ascii_lowercase();
-        let effort = crate::model_store::normalize_strata_effort_str(&get_val("--effort"));
+        let shape = extract_strata_script_shape_from_lines(&non_comment_lines, content);
+        let effort = crate::model_store::normalize_effort_for_strata_shape(
+            &get_val("--effort"),
+            &shape,
+        )
+        .unwrap_or_default();
 
         StrataTuneParams {
             context: get_val("--context"),
@@ -1087,7 +1193,7 @@ impl StrataTuneParams {
             draft_vocab: get_val("--draft-vocab"),
             mtp: {
                 let v = get_val("--mtp").trim().to_ascii_lowercase();
-                if matches!(v.as_str(), "on" | "off") {
+                if matches!(v.as_str(), "on" | "off" | "auto") {
                     v
                 } else {
                     String::new()
@@ -1120,7 +1226,7 @@ pub(in crate::script) fn remove_kv_flag_non_comment(content: &str, flag: &str) -
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
     let pat = format!(
-        r#"(?i)(?:^|\s)["']?{}["']?(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\\\S+|-\d\S*|[^\s^\\-]\S*))"#,
+        r#"(?i)(?:^|\s)["']?{}["']?(?:=("[^"]*"|'[^']*'|\S+)|\s+("[^"]*"|'[^']*'|\\\S+|-\d\S*|[^\s^\\-]\S*))"#,
         regex::escape(flag)
     );
     let Ok(re) = regex::Regex::new(&pat) else {
@@ -1132,7 +1238,30 @@ pub(in crate::script) fn remove_kv_flag_non_comment(content: &str, flag: &str) -
         if is_non_exec_launch_line(line) {
             lines.push(line.to_string());
         } else {
-            lines.push(re.replace_all(line, "").to_string());
+            lines.push(
+                re.replace_all(line, |caps: &regex::Captures| {
+                    let Some(m) = caps.get(0) else {
+                        return String::new();
+                    };
+                    if line[m.end()..].trim().is_empty() {
+                        let val_part = caps
+                            .get(1)
+                            .or_else(|| caps.get(2))
+                            .map(|v| v.as_str())
+                            .unwrap_or("");
+                        if let Some(cont) = trailing_continuation_char(val_part) {
+                            let lead = if m.as_str().starts_with(char::is_whitespace) {
+                                " "
+                            } else {
+                                ""
+                            };
+                            return format!("{lead}{cont}");
+                        }
+                    }
+                    String::new()
+                })
+                .into_owned(),
+            );
         }
     }
     let mut out = lines.join(nl);
@@ -1192,7 +1321,7 @@ fn remove_set_key_non_comment(content: &str, key: &str) -> String {
     let trailing_nl = content.ends_with('\n');
     let k = regex::escape(key);
     let pat = format!(
-        r#"(?i)(?:^|\s)["']?--set["']?(?:=|\s+)(?:"{k}=[^"]*"|'{k}=[^']*'|{k}=(?:"[^"]*"|'[^']*'|\S+))"#,
+        r#"(?i)(?:^|\s)["']?--set["']?(?:=|\s+)("{k}=[^"]*"|'{k}=[^']*'|{k}=(?:"[^"]*"|'[^']*'|\S+))"#,
         k = k
     );
     let Ok(re) = regex::Regex::new(&pat) else {
@@ -1204,7 +1333,28 @@ fn remove_set_key_non_comment(content: &str, key: &str) -> String {
         if is_non_exec_launch_line(line) {
             lines.push(line.to_string());
         } else {
-            lines.push(re.replace_all(line, "").to_string());
+            lines.push(
+                re.replace_all(line, |caps: &regex::Captures| {
+                    let Some(m) = caps.get(0) else {
+                        return String::new();
+                    };
+                    if line[m.end()..].trim().is_empty() {
+                        let pair_part = caps.get(1).map(|v| v.as_str()).unwrap_or("");
+                        if let Some((_, val_part)) = pair_part.split_once('=') {
+                            if let Some(cont) = trailing_continuation_char(val_part) {
+                                let lead = if m.as_str().starts_with(char::is_whitespace) {
+                                    " "
+                                } else {
+                                    ""
+                                };
+                                return format!("{lead}{cont}");
+                            }
+                        }
+                    }
+                    String::new()
+                })
+                .into_owned(),
+            );
         }
     }
     let mut out = lines.join(nl);
@@ -1286,10 +1436,13 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
     let mut out = content.to_string();
     // 清理旧 strata-q4-lite 已失效的 --vram-reserve（不影响 --vram-reserve-mib）
     out = remove_kv_flag_non_comment(&out, "--vram-reserve");
-    let norm_effort = crate::model_store::normalize_strata_effort_str(&p.effort);
+    let cmd_lines = parse_strata_cmd_lines(&out);
+    let shape = extract_strata_script_shape_from_lines(&cmd_lines, &out);
+    let norm_effort = crate::model_store::normalize_effort_for_strata_shape(&p.effort, &shape)
+        .unwrap_or_default();
     let norm_mtp = {
         let v = p.mtp.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "on" | "off") {
+        if matches!(v.as_str(), "on" | "off" | "auto") {
             v
         } else {
             String::new()
@@ -1359,12 +1512,9 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         out = insert_after_launch(&out, "--set STRATA_INK_KV_PREALLOC=1");
     }
 
-    // 按需延迟加载：统一写为 --set lazy-load=1，先清旧格式
+    // 按需延迟加载：Strata 0.2.34+ 已退役 --set lazy-load=1，仅清理旧脚本残留参数
     out = remove_bool_flag_non_comment(&out, "--lazy");
     out = remove_set_key_non_comment(&out, "lazy-load");
-    if p.lazy_load {
-        out = insert_after_launch(&out, "--set lazy-load=1");
-    }
 
     // KV 卸载 / 空闲卸载 / 流式 KV 常驻：统一写为 --set <key>=<val>
     for (cli_flag, set_key, raw) in [
@@ -1376,7 +1526,15 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         out = remove_set_key_non_comment(&out, set_key);
         let v = raw.trim();
         if !v.is_empty() && !v.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            out = insert_after_launch(&out, &format!("--set {}={}", set_key, v));
+            let out_val = if set_key == "idle-unload" {
+                match v.parse::<u64>() {
+                    Ok(mins) => mins.saturating_mul(60).to_string(),
+                    Err(_) => v.to_string(),
+                }
+            } else {
+                v.to_string()
+            };
+            out = insert_after_launch(&out, &format!("--set {}={}", set_key, out_val));
         }
     }
 
@@ -1571,20 +1729,38 @@ pub enum StrataScenePreset {
     MultiSlot,
 }
 
+fn is_inkling_strata_shape(shape: &str) -> bool {
+    let s = shape.trim().to_ascii_lowercase();
+    matches!(s.as_str(), "inkling2" | "inkling2_loop") || s.contains("inkling")
+}
+
 impl StrataScenePreset {
     pub fn apply_to_model_params(self, p: &mut crate::model_store::ModelParams) {
+        self.apply_to_model_params_for_shape(p, "");
+    }
+
+    pub fn apply_to_model_params_for_shape(
+        self,
+        p: &mut crate::model_store::ModelParams,
+        shape: &str,
+    ) {
+        let allow_inkling = is_inkling_strata_shape(shape);
         match self {
             Self::LongCtx => {
                 p.ctx = "256k".to_string();
                 p.kv = "q4_0".to_string();
-                p.kv_offload = "auto".to_string();
+                if allow_inkling {
+                    p.kv_offload = "auto".to_string();
+                }
                 p.parallel = "1".to_string();
             }
             Self::CodeSpeed => {
                 p.ctx = "128k".to_string();
                 p.kv = "int8".to_string();
                 p.drafting = "auto".to_string();
-                p.turbo = "turbo".to_string();
+                if allow_inkling {
+                    p.turbo = "turbo".to_string();
+                }
                 p.parallel = "1".to_string();
             }
             Self::Qwen4Mtp => {
@@ -1611,24 +1787,35 @@ impl StrataScenePreset {
                 p.ctx = "64k".to_string();
                 p.kv = "int8".to_string();
                 p.parallel = "4".to_string();
-                p.kv_offload = "auto".to_string();
+                if allow_inkling {
+                    p.kv_offload = "auto".to_string();
+                }
             }
         }
     }
 
     pub fn apply_to_strata_params(self, p: &mut StrataTuneParams) {
+        self.apply_to_strata_params_for_shape(p, "");
+    }
+
+    pub fn apply_to_strata_params_for_shape(self, p: &mut StrataTuneParams, shape: &str) {
+        let allow_inkling = is_inkling_strata_shape(shape);
         match self {
             Self::LongCtx => {
                 p.context = "256k".to_string();
                 p.kv = "q4_0".to_string();
-                p.kv_offload = "auto".to_string();
+                if allow_inkling {
+                    p.kv_offload = "auto".to_string();
+                }
                 p.parallel = "1".to_string();
             }
             Self::CodeSpeed => {
                 p.context = "128k".to_string();
                 p.kv = "int8".to_string();
                 p.drafting = "auto".to_string();
-                p.turbo = "turbo".to_string();
+                if allow_inkling {
+                    p.turbo = "turbo".to_string();
+                }
                 p.parallel = "1".to_string();
             }
             Self::Qwen4Mtp => {
@@ -1655,7 +1842,9 @@ impl StrataScenePreset {
                 p.context = "64k".to_string();
                 p.kv = "int8".to_string();
                 p.parallel = "4".to_string();
-                p.kv_offload = "auto".to_string();
+                if allow_inkling {
+                    p.kv_offload = "auto".to_string();
+                }
             }
         }
     }
@@ -1864,10 +2053,10 @@ pub fn apply_model_preset_to_strata(
         }
     }
     let mtp_v = p.mtp.trim().to_ascii_lowercase();
-    if matches!(mtp_v.as_str(), "on" | "off") {
+    if matches!(mtp_v.as_str(), "on" | "off" | "auto") {
         params.mtp = mtp_v;
     }
-    let eff = crate::model_store::normalize_strata_effort_str(&p.reasoning_effort);
+    let eff = normalize_strata_effort_union(&p.reasoning_effort);
     if !eff.is_empty() {
         params.effort = eff;
     }
@@ -1937,7 +2126,7 @@ pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store
         draft_vocab: p.draft_vocab.trim().to_string(),
         mtp: {
             let v = p.mtp.trim().to_ascii_lowercase();
-            if matches!(v.as_str(), "on" | "off") {
+            if matches!(v.as_str(), "on" | "off" | "auto") {
                 v
             } else {
                 String::new()
@@ -1959,7 +2148,7 @@ pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store
         qwen4_route: String::new(),
         ram_keep_gib: p.ram_keep_gib.trim().to_string(),
         reasoning: p.thinking.trim().to_string(),
-        reasoning_effort: crate::model_store::normalize_strata_effort_str(&p.effort),
+        reasoning_effort: normalize_strata_effort_union(&p.effort),
         ..Default::default()
     }
 }
@@ -2050,6 +2239,7 @@ pub fn sync_tune_params_to_model(entry: &mut crate::model_store::LlamaModel, tp:
 fn write_strata_params_into(
     dst_params: &mut crate::model_store::ModelParams,
     sp: &StrataTuneParams,
+    shape: Option<&str>,
 ) {
     // 核心必填/常用字段留空时保留模型库原值，避免脚本未写时误清
     for (dst, src) in [
@@ -2075,7 +2265,11 @@ fn write_strata_params_into(
     dst_params.kv_offload = sp.kv_offload.trim().to_string();
     dst_params.ram_keep_gib = sp.ram_keep_gib.trim().to_string();
     dst_params.reasoning = sp.thinking.trim().to_string();
-    dst_params.reasoning_effort = crate::model_store::normalize_strata_effort_str(&sp.effort);
+    dst_params.reasoning_effort = match shape {
+        Some(s) => crate::model_store::normalize_effort_for_strata_shape(&sp.effort, s)
+            .unwrap_or_default(),
+        None => normalize_strata_effort_union(&sp.effort),
+    };
     // 0.2.34 起路由已退役：同步脚本参数时顺带清掉模型库里残留的旧 qwen4_route
     dst_params.qwen4_route.clear();
     dst_params.no_api_key = sp.no_api_key;
@@ -2095,14 +2289,16 @@ pub fn sync_strata_params_to_model(
     entry: &mut crate::model_store::LlamaModel,
     sp: &StrataTuneParams,
 ) {
+    let shape = identify_strata_series_from_fields(&entry.arch, "", &entry.name, &entry.path)
+        .map(|si| si.shape);
     if resolve_engine(entry) != "strata" {
         let prof = entry
             .strata_profile
             .get_or_insert_with(crate::model_store::EngineProfile::default);
-        write_strata_params_into(&mut prof.params, sp);
+        write_strata_params_into(&mut prof.params, sp, shape.as_deref());
         return;
     }
-    write_strata_params_into(&mut entry.params, sp);
+    write_strata_params_into(&mut entry.params, sp, shape.as_deref());
     if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
         entry.sync_active_profile();
     }
@@ -2363,7 +2559,7 @@ mod round2_tests {
             ..Default::default()
         };
         let sp = StrataTuneParams::default();
-        write_strata_params_into(&mut dst, &sp);
+        write_strata_params_into(&mut dst, &sp, Some(""));
         assert_eq!(dst.ctx, "64k");
         assert_eq!(dst.parallel, "2");
         assert_eq!(dst.kv, "int8");
@@ -2408,6 +2604,90 @@ mod round2_tests {
         let tail_script = "llama-server -m a.gguf --flash-attn\n";
         let tp2 = TuneParams::from_content(tail_script);
         assert_eq!(tp2.fa, "on");
+    }
+
+    #[test]
+    fn test_apply_strata_tune_shape_with_trailing_log_path() {
+        let glimmer_script =
+            "strata launch --model D:\\models\\Muse-Glimmer-1.5-30B\\m.gguf --log-dir D:\\logs\\server.log\n";
+        let sp = StrataTuneParams {
+            effort: "medium".into(),
+            ..Default::default()
+        };
+        let out = apply_strata_tune(glimmer_script, &sp);
+        assert!(out.contains("--effort medium"), "Glimmer 应保留 medium: {out}");
+
+        let dsv41_script =
+            "strata launch --model D:\\models\\DeepSeek-V4.1-Flash\\m.gguf --log-dir D:\\logs\\server.log\n";
+        let sp_none = StrataTuneParams {
+            effort: "none".into(),
+            ..Default::default()
+        };
+        let out_none = apply_strata_tune(dsv41_script, &sp_none);
+        assert!(out_none.contains("--effort none"), "DSV41 应保留 none: {out_none}");
+
+        let sp_max = StrataTuneParams {
+            effort: "max".into(),
+            ..Default::default()
+        };
+        let out_max = apply_strata_tune(dsv41_script, &sp_max);
+        assert!(out_max.contains("--effort max"), "DSV41 应保留 max: {out_max}");
+    }
+
+    #[test]
+    fn test_replace_and_remove_preserve_attached_continuation() {
+        let script = "llama-server -m a.gguf -c 8192^\n  -ngl 99\n";
+        let (replaced, hit) = replace_flag_non_comment(script, &["-c"], "16384");
+        assert!(hit);
+        assert!(
+            replaced.contains("-c 16384^\n"),
+            "替换时应保留紧贴值末尾的 ^: {replaced}"
+        );
+        let removed = remove_kv_flag_non_comment(script, "-c");
+        assert!(
+            removed.contains("^\n"),
+            "移除时应保留紧贴值末尾的 ^: {removed}"
+        );
+        assert!(!removed.contains("8192"), "{removed}");
+    }
+
+    #[test]
+    fn test_strata_idle_unload_minutes_seconds_roundtrip() {
+        let base = "strata launch --model q4.gguf\n";
+        let sp = StrataTuneParams {
+            idle_unload: "60".into(),
+            ..Default::default()
+        };
+        let written = apply_strata_tune(base, &sp);
+        assert!(
+            written.contains("--set idle-unload=3600"),
+            "应把 60 分钟写为 3600 秒: {written}"
+        );
+        let parsed = StrataTuneParams::from_content(&written);
+        assert_eq!(parsed.idle_unload, "60");
+
+        let ceil_parsed =
+            StrataTuneParams::from_content("strata launch --set idle-unload=61\n");
+        assert_eq!(ceil_parsed.idle_unload, "2");
+    }
+
+    #[test]
+    fn test_remove_set_key_preserves_attached_continuation() {
+        let caret = "strata launch --set idle-unload=60^\n  --context 32k\n";
+        let out_caret = remove_set_key_non_comment(caret, "idle-unload");
+        assert!(
+            out_caret.contains("^\n"),
+            "移除 --set 时应保留紧贴值末尾的 ^: {out_caret}"
+        );
+        assert!(!out_caret.contains("idle-unload"), "{out_caret}");
+
+        let slash = "strata launch --set kv-resident=32768\\\n  --context 32k\n";
+        let out_slash = remove_set_key_non_comment(slash, "kv-resident");
+        assert!(
+            out_slash.contains("\\\n"),
+            "移除 --set 时应保留紧贴值末尾的 \\: {out_slash}"
+        );
+        assert!(!out_slash.contains("kv-resident"), "{out_slash}");
     }
 }
 

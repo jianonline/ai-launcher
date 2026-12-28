@@ -206,7 +206,8 @@ pub(crate) struct StrataStreamHandle {
     thread_done: Arc<AtomicBool>,
     stop_reason: Arc<Mutex<Option<script::StrataStreamStop>>>,
     unsupported_keys: HashMap<String, Instant>,
-    retry_after: Option<(String, Instant)>,
+    retry_after: HashMap<String, Instant>,
+    probe_gen: Option<Arc<AtomicU64>>,
 }
 
 impl Default for StrataStreamHandle {
@@ -220,12 +221,32 @@ impl Default for StrataStreamHandle {
             thread_done: Arc::new(AtomicBool::new(true)),
             stop_reason: Arc::new(Mutex::new(None)),
             unsupported_keys: HashMap::new(),
-            retry_after: None,
+            retry_after: HashMap::new(),
+            probe_gen: None,
         }
     }
 }
 
+struct StreamDoneGuard {
+    connected: Arc<AtomicBool>,
+    thread_done: Arc<AtomicBool>,
+    ctx: egui::Context,
+}
+
+impl Drop for StreamDoneGuard {
+    fn drop(&mut self) {
+        self.connected.store(false, Ordering::Relaxed);
+        self.thread_done.store(true, Ordering::Release);
+        self.ctx.request_repaint();
+    }
+}
+
 impl StrataStreamHandle {
+    /// 绑定 `App::strata_probe_gen`，用于丢弃旧代次 SSE 回调对新目标缓存的写入。
+    pub(crate) fn set_probe_gen(&mut self, probe_gen: Arc<AtomicU64>) {
+        self.probe_gen = Some(probe_gen);
+    }
+
     /// 立即通知当前后台 SSE 线程停止（线程在最多 1.5s 读超时内退出）。
     pub(crate) fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
@@ -254,19 +275,25 @@ impl StrataStreamHandle {
             .is_some_and(|t| t.elapsed() < SSE_UNSUPPORTED_COOLDOWN)
     }
 
+    fn set_retry_after(&mut self, ep_key: String, until: Instant) {
+        if self.retry_after.len() >= 64 {
+            let now = Instant::now();
+            self.retry_after.retain(|_, t| now < *t);
+            if self.retry_after.len() >= 64 {
+                self.retry_after.clear();
+            }
+        }
+        self.retry_after.insert(ep_key, until);
+    }
+
     /// 手动刷新时清除退避与不支持标记，立即重连 SSE。
     pub(crate) fn force_reconnect(&mut self, key: &str) {
         self.stop();
         let prefix = format!("{key}@");
         self.unsupported_keys
             .retain(|k, _| k != key && !k.starts_with(&prefix));
-        if self
-            .retry_after
-            .as_ref()
-            .is_some_and(|(k, _)| k == key || k.starts_with(&prefix))
-        {
-            self.retry_after = None;
-        }
+        self.retry_after
+            .retain(|k, _| k != key && !k.starts_with(&prefix));
     }
 
     /// 确保目标 Strata 实例的 SSE 后台流处于运行状态；若不支持或处于退避窗口则直接返回，
@@ -304,7 +331,7 @@ impl StrataStreamHandle {
                         self.unsupported_keys.insert(old_ep, Instant::now());
                     }
                     script::StrataStreamStop::AuthRequired => {
-                        self.retry_after = Some((old_ep, Instant::now() + SSE_AUTH_RETRY));
+                        self.set_retry_after(old_ep, Instant::now() + SSE_AUTH_RETRY);
                         if old_key == key && old_port == port {
                             let mut cg = cache.lock().unwrap_or_else(|e| e.into_inner());
                             *cg = Some((
@@ -317,8 +344,7 @@ impl StrataStreamHandle {
                         }
                     }
                     script::StrataStreamStop::Disconnected => {
-                        self.retry_after =
-                            Some((old_ep, Instant::now() + SSE_DISCONNECT_RETRY));
+                        self.set_retry_after(old_ep, Instant::now() + SSE_DISCONNECT_RETRY);
                     }
                     script::StrataStreamStop::Cancelled => {}
                 }
@@ -341,10 +367,12 @@ impl StrataStreamHandle {
         if self.is_unsupported(&ep_key) {
             return;
         }
-        if let Some((rk, until)) = &self.retry_after {
-            if rk == &ep_key && Instant::now() < *until {
-                return;
-            }
+        if self
+            .retry_after
+            .get(&ep_key)
+            .is_some_and(|until| Instant::now() < *until)
+        {
+            return;
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -367,6 +395,7 @@ impl StrataStreamHandle {
             Preset {
                 cache_id: String,
                 preset: String,
+                api_key: String,
                 no_api_key: bool,
             },
         }
@@ -375,14 +404,29 @@ impl StrataStreamHandle {
             StrataMonitorTarget::Model { model, .. } => KeySource::Preset {
                 cache_id: key.clone(),
                 preset: script::strata_model_preset(model),
+                api_key: model.params.api_key.clone(),
                 no_api_key: model.params.no_api_key,
             },
         };
         let cache_clone = cache.clone();
         let fails_clone = fails.clone();
         let ctx_clone = ctx.clone();
+        let gen_ref = self.probe_gen.clone();
+        let expected_gen = gen_ref.as_ref().map(|g| g.load(Ordering::Acquire));
 
         std::thread::spawn(move || {
+            let _done_guard = StreamDoneGuard {
+                connected: connected.clone(),
+                thread_done: thread_done.clone(),
+                ctx: ctx_clone.clone(),
+            };
+            let is_stale = || {
+                stop_flag.load(Ordering::Relaxed)
+                    || gen_ref
+                        .as_ref()
+                        .zip(expected_gen)
+                        .is_some_and(|(g, exp)| g.load(Ordering::Acquire) != exp)
+            };
             let bearer = match key_source {
                 KeySource::Script(ref s) => {
                     script::resolve_strata_telemetry_key_for_script(s, false)
@@ -390,17 +434,11 @@ impl StrataStreamHandle {
                 KeySource::Preset {
                     ref cache_id,
                     ref preset,
+                    ref api_key,
                     no_api_key,
-                } => {
-                    let gk = script::global_strata_api_key();
-                    let gkt = gk.trim();
-                    let has_valid_global = !gkt.is_empty() && script::valid_api_key(gkt);
-                    if no_api_key && !has_valid_global {
-                        None
-                    } else {
-                        script::resolve_strata_telemetry_key_for_preset(&port, cache_id, preset, false)
-                    }
-                }
+                } => script::resolve_strata_telemetry_key_for_preset(
+                    &port, cache_id, preset, api_key, no_api_key, false,
+                ),
             };
             let mut last_tier_fetch: Option<Instant> = None;
             let mut last_seen_reqs: Option<u64> = None;
@@ -410,7 +448,7 @@ impl StrataStreamHandle {
                               last_seen_reqs: &mut Option<u64>,
                               cached_tier: &mut Option<script::StrataTierTelemetry>| {
                 let mut handle_snap = |mut snap: script::StrataSnapshot| {
-                    if stop_flag.load(Ordering::Relaxed) {
+                    if is_stale() {
                         return;
                     }
                     let reqs_changed = snap.totals_requests != *last_seen_reqs;
@@ -429,13 +467,14 @@ impl StrataStreamHandle {
                     if let Some(ref tier) = *cached_tier {
                         tier.apply_to(&mut snap);
                     }
-                    if stop_flag.load(Ordering::Relaxed) {
+                    let mut cg = cache_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_stale() {
                         return;
                     }
                     connected.store(true, Ordering::Relaxed);
                     fails_clone.store(0, Ordering::Relaxed);
-                    *cache_clone.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((key.clone(), snap));
+                    *cg = Some((key.clone(), snap));
+                    drop(cg);
                     seq.fetch_add(1, Ordering::Release);
                     ctx_clone.request_repaint();
                 };
@@ -447,9 +486,7 @@ impl StrataStreamHandle {
                 &mut last_seen_reqs,
                 &mut cached_tier,
             );
-            if reason == script::StrataStreamStop::AuthRequired
-                && !stop_flag.load(Ordering::Relaxed)
-            {
+            if reason == script::StrataStreamStop::AuthRequired && !is_stale() {
                 let fresh = match key_source {
                     KeySource::Script(ref s) => {
                         script::resolve_strata_telemetry_key_for_script(s, true)
@@ -457,21 +494,13 @@ impl StrataStreamHandle {
                     KeySource::Preset {
                         ref cache_id,
                         ref preset,
+                        ref api_key,
                         no_api_key,
-                    } => {
-                        let gk = script::global_strata_api_key();
-                        let gkt = gk.trim();
-                        let has_valid_global = !gkt.is_empty() && script::valid_api_key(gkt);
-                        if no_api_key && !has_valid_global {
-                            None
-                        } else {
-                            script::resolve_strata_telemetry_key_for_preset(
-                                &port, cache_id, preset, true,
-                            )
-                        }
-                    }
+                    } => script::resolve_strata_telemetry_key_for_preset(
+                        &port, cache_id, preset, api_key, no_api_key, true,
+                    ),
                 };
-                if fresh != bearer && !stop_flag.load(Ordering::Relaxed) {
+                if fresh != bearer && !is_stale() {
                     reason = run_stream(
                         fresh.as_deref(),
                         &mut last_tier_fetch,
@@ -480,10 +509,7 @@ impl StrataStreamHandle {
                     );
                 }
             }
-            connected.store(false, Ordering::Relaxed);
             *stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
-            thread_done.store(true, Ordering::Release);
-            ctx_clone.request_repaint();
         });
     }
 }
@@ -494,6 +520,7 @@ pub(crate) struct StrataMonitorHistory {
     target_key: String,
     instance_id: String,
     last_probe_at: Option<Instant>,
+    last_probe_seq: u64,
     last_stream_seq: u64,
     last_counter: Option<(u64, Instant)>,
     pub(crate) last_agg_tps: Option<f64>,
@@ -506,6 +533,7 @@ impl StrataMonitorHistory {
     pub(crate) fn clear(&mut self) {
         self.instance_id.clear();
         self.last_probe_at = None;
+        self.last_probe_seq = 0;
         self.last_stream_seq = 0;
         self.last_counter = None;
         self.last_agg_tps = None;
@@ -516,13 +544,14 @@ impl StrataMonitorHistory {
 
     /// 按一次新的 `/v1/telemetry`（轮询或 SSE）采样推进历史缓冲。
     /// - 切换目标或 `instance.id` 变更（服务重启）时自动重置历史与单调计数器基线；
-    /// - SSE 按 `stream_seq` 去重，轮询按 `probe_at` 去重，避免 60fps 帧循环重复压入相同样本；
+    /// - SSE 按 `stream_seq` 去重，HTTP 轮询优先按 `probe_seq` 去重（缺失时回落 `probe_at`），避免 60fps 帧循环重复压入相同样本；
     /// - 两次采样间隔 > 30s 或计数器回落时放弃计算聚合吞吐差值；
     /// - `activity_events` 按 `seq` 去重并保留最近 32 条，避免某一帧无新事件时画面闪烁。
     pub(crate) fn ingest(
         &mut self,
         target_key: &str,
         probe_at: Option<Instant>,
+        probe_seq: Option<u64>,
         stream_seq: Option<u64>,
         snap: &script::StrataSnapshot,
         now: Instant,
@@ -546,6 +575,11 @@ impl StrataMonitorHistory {
                 return;
             }
             self.last_stream_seq = sseq;
+        } else if let Some(pseq) = probe_seq.filter(|&v| v > 0) {
+            if self.last_probe_seq == pseq {
+                return;
+            }
+            self.last_probe_seq = pseq;
         } else if let Some(pat) = probe_at {
             if self.last_probe_at == Some(pat) {
                 return;
@@ -786,26 +820,26 @@ mod tests {
             active: Some(1),
             ..Default::default()
         };
-        h.ingest("s:a", Some(t0), None, &snap, t0);
+        h.ingest("s:a", Some(t0), None, None, &snap, t0);
         assert_eq!(h.len(), 1);
         assert_eq!(h.last_agg_tps, None);
 
         // 2 秒后新增 100 token -> 聚合吞吐 50 t/s
         let t1 = t0 + Duration::from_secs(2);
         snap.output_tokens_server_counter = Some(200);
-        h.ingest("s:a", Some(t1), None, &snap, t1);
+        h.ingest("s:a", Some(t1), None, None, &snap, t1);
         assert_eq!(h.len(), 2);
         let agg = h.last_agg_tps.expect("应计算出聚合吞吐");
         assert!((agg - 50.0).abs() < 0.1);
 
         // 同一 probe_at 重复调用应去重
-        h.ingest("s:a", Some(t1), None, &snap, t1 + Duration::from_millis(50));
+        h.ingest("s:a", Some(t1), None, None, &snap, t1 + Duration::from_millis(50));
         assert_eq!(h.len(), 2);
 
         // 超过 30 秒间隔应放弃计算聚合差值
         let t2 = t1 + Duration::from_secs(35);
         snap.output_tokens_server_counter = Some(500);
-        h.ingest("s:a", Some(t2), None, &snap, t2);
+        h.ingest("s:a", Some(t2), None, None, &snap, t2);
         assert_eq!(h.len(), 3);
         assert_eq!(h.last_agg_tps, None);
 
@@ -813,7 +847,7 @@ mod tests {
         let t3 = t2 + Duration::from_secs(2);
         snap.instance_id = "boot-2".to_string();
         snap.output_tokens_server_counter = Some(10);
-        h.ingest("s:a", Some(t3), None, &snap, t3);
+        h.ingest("s:a", Some(t3), None, None, &snap, t3);
         assert_eq!(h.len(), 1);
         assert_eq!(h.last_agg_tps, None);
     }
@@ -843,12 +877,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        h.ingest("s:sse", None, Some(10), &snap, t0);
+        h.ingest("s:sse", None, None, Some(10), &snap, t0);
         assert_eq!(h.len(), 1);
         assert_eq!(h.merged_events.len(), 2);
 
         // 相同 stream_seq 应去重
-        h.ingest("s:sse", None, Some(10), &snap, t0 + Duration::from_millis(20));
+        h.ingest("s:sse", None, None, Some(10), &snap, t0 + Duration::from_millis(20));
         assert_eq!(h.len(), 1);
 
         // 新 stream_seq 携带重叠 seq=2 与新增 seq=3，只应追加 seq=3
@@ -868,14 +902,14 @@ mod tests {
                 detail: String::new(),
             },
         ];
-        h.ingest("s:sse", None, Some(11), &snap, t0 + Duration::from_secs(1));
+        h.ingest("s:sse", None, None, Some(11), &snap, t0 + Duration::from_secs(1));
         assert_eq!(h.len(), 2);
         assert_eq!(h.merged_events.len(), 3);
         assert_eq!(h.merged_events.back().unwrap().seq, 3);
 
         // 后续帧不含事件时，已保留的事件不闪烁消失
         snap.activity_events.clear();
-        h.ingest("s:sse", None, Some(12), &snap, t0 + Duration::from_secs(2));
+        h.ingest("s:sse", None, None, Some(12), &snap, t0 + Duration::from_secs(2));
         assert_eq!(h.len(), 3);
         assert_eq!(h.merged_events.len(), 3);
 
@@ -885,7 +919,7 @@ mod tests {
             script::StrataActivityEvent { seq: 5, kind: "e5".to_string(), ..Default::default() },
             script::StrataActivityEvent { seq: 4, kind: "e4".to_string(), ..Default::default() },
         ];
-        h.ingest("s:sse", None, Some(13), &snap, t0 + Duration::from_secs(3));
+        h.ingest("s:sse", None, None, Some(13), &snap, t0 + Duration::from_secs(3));
         assert_eq!(h.merged_events.len(), 6);
         let seqs: Vec<u64> = h.merged_events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
@@ -1004,7 +1038,7 @@ mod tests {
             output_tokens_server_counter: Some(100),
             ..Default::default()
         };
-        h.ingest("s:b", None, Some(1), &snap, t0);
+        h.ingest("s:b", None, None, Some(1), &snap, t0);
         assert_eq!(h.last_agg_tps, None);
 
         // 每 30ms 突发 10 帧（单帧 dt <= 0.05s），累计 300ms 新增 30 tokens -> 跨过 50ms 窗口后应正常算出 ~100 t/s
@@ -1012,6 +1046,7 @@ mod tests {
             snap.output_tokens_server_counter = Some(100 + i * 3);
             h.ingest(
                 "s:b",
+                None,
                 None,
                 Some(1 + i),
                 &snap,
@@ -1038,7 +1073,7 @@ mod tests {
             activity_events: events,
             ..Default::default()
         };
-        h.ingest("s:noseq", Some(t0), None, &snap, t0);
+        h.ingest("s:noseq", Some(t0), None, None, &snap, t0);
         assert_eq!(h.merged_events.len(), MAX_ACTIVITY_EVENTS);
         assert_eq!(h.merged_events.front().unwrap().kind, "ev-9");
         assert_eq!(h.merged_events.back().unwrap().kind, "ev-40");
@@ -1056,7 +1091,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        h.ingest("s:legacy", Some(t0), None, &snap, t0);
+        h.ingest("s:legacy", Some(t0), None, None, &snap, t0);
         assert_eq!(h.merged_events.len(), 1);
         assert_eq!(h.merged_events.back().unwrap().seq, 50);
 
@@ -1066,7 +1101,7 @@ mod tests {
             script::StrataActivityEvent { seq: 2, kind: "restarted-2".to_string(), ..Default::default() },
         ];
         let t1 = t0 + Duration::from_secs(2);
-        h.ingest("s:legacy", Some(t1), None, &snap, t1);
+        h.ingest("s:legacy", Some(t1), None, None, &snap, t1);
         let seqs: Vec<u64> = h.merged_events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2]);
     }
@@ -1084,5 +1119,25 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].severity, StrataAlertSeverity::Warn);
         assert!(alerts[0].summary.contains("24.5"), "{alerts:?}");
+    }
+
+    #[test]
+    fn test_strata_monitor_history_dedups_http_by_probe_seq() {
+        let mut h = StrataMonitorHistory::default();
+        let t0 = Instant::now();
+        let mut snap = script::StrataSnapshot {
+            instance_id: "http-1".to_string(),
+            answer_tok_s: Some(30.0),
+            ..Default::default()
+        };
+        h.ingest("s:h", Some(t0), Some(1), None, &snap, t0);
+        assert_eq!(h.len(), 1);
+        // 相同 probe_seq 应去重
+        h.ingest("s:h", Some(t0), Some(1), None, &snap, t0 + Duration::from_millis(50));
+        assert_eq!(h.len(), 1);
+        // 相同 probe_at 但新的 probe_seq（如在途探测完成后晚到）必须入队，不能被丢弃
+        snap.answer_tok_s = Some(45.0);
+        h.ingest("s:h", Some(t0), Some(2), None, &snap, t0 + Duration::from_millis(800));
+        assert_eq!(h.len(), 2);
     }
 }

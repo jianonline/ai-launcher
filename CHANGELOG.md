@@ -5,6 +5,54 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.17] - 2026-12-28
+
+### 简体中文
+
+#### 四轮全仓深度审计与安全加固 (4-Round Audit & Hardening)
+- **安全与鉴权加固 (`src/config.rs`, `src/proc.rs`, `src/wrap.rs`, `src/router.rs`, `src/router_anthropic.rs`, `src/engine.rs`, `src/update.rs`, `src/system/update_net.rs`, `src/script/launch/{script_run,export}.rs`)**：
+  - `generate_router_api_key` 移除可预测降级分支，强熵源失败时拒绝保存 LAN 配置；Windows `.cmd`/`.bat` 加固 `/d /v:off`、元字符校验与 `script_run.rs` 拒执危险路径；导出 `.sh` 与 `.lan/` 副本在 Unix 改用 `0o700`。
+  - 统一路由（含 Anthropic `/v1/messages`）CORS 收窄为同源或本机回环（要求 `http(s)://`、拒绝 userinfo `@` 与非法端口）；本机模式校验 `Host` 防 DNS rebinding；限制转发路径为 `/v1/*` 白名单并拦截穿越；`GET /v1/models/<id>` 直返快照，未匹配路径返回 404 不再冷启动默认模型。
+  - 引擎更新 SHA-256 校验改为 fail-closed，Unix `curl` 全量补齐 `--proto =https --proto-redir =https` 与 GitHub 主机白名单；解压前增加 zip/tar 路径穿越与软链检查；更新/下载目录私有化并拒绝软链跟随。
+- **并发、进程生命周期与数据安全 (`src/ui/panels/{tools,strata_monitor,bg_results,actions,mod}.rs`, `src/script/{process,metrics}.rs`, `src/script/launch/{direct,stop,script_run}.rs`, `src/main.rs`)**：
+  - 硬链接去重增加双哈希前后元数据与身份复核（防 TOCTOU）、Windows 单句柄 `SetFileInformationByHandle` 安全删除、`file_index == 0` / `nlinks >= 2` 统一校验、组外 `keep_src` 不丢组、扫描/比对/去重互斥及保留设备名拦截；伴随查重增加全量 SHA-256 复核。
+  - 修复 Linux `/proc/<pid>/stat` `starttime` 下标 `.nth(18) → .nth(19)`；`script_run.rs` 在 `spawn` 后立即登记 PID；`process.rs` 串行化持久化快照写盘并让 `kill_pid_tree` 返回 `Result<(), String>`；`stop_*` 接入 `launch_serial_lock`（内部使用 `stop_script_unlocked` 防死锁）；`App::drop` 优先调用 `kill_all_owned_pids()`。
+  - 路由增加按代次 `in_flight` 保护（切模型等待排空或返回 503，不强杀流式输出）、停机短读超时退出，并在调优/测速/引擎更新期间自动暂停；Strata SSE 线程补齐 RAII 守卫与代次校验。
+  - `stage_external_shards_into_model_dir` 与 `stage_strata_ple_into_model_dir` 统一 `si != 0` 与临时链接原子替换/回滚；Strata 临时运行配置改用私有唯一文件并上报写失败。
+- **网络、代理、协议与解析修复 (`src/model_hub.rs`, `src/script/{metrics,companions,comfy}.rs`, `src/router_anthropic.rs`, `src/system/{env,proc_gpu,update_net}.rs`, `src/script/tune/{mod,gguf,strata_cfg}.rs`)**：
+  - `http_get_auth_status` 严格校验响应体完整与 3s 总超时，杜绝截断 Prometheus 触发误重启双倍累计；`quick_chat_bench_stream` 与 `openai_to_anthropic_response` 不再吞错；`decode_chunked_body_bytes` 兼容裸 `\n` 并保留已解码内容。
+  - `model_hub.rs` 移除宽泛 `"416"` 子串匹配防误删 `.part`，并添加 `--speed-limit 1024 --speed-time 60`；Windows PowerShell 代理支持 `user:pass@` 凭据并显式禁用直连默认代理，全仓库统一清理 `NO_PROXY`/`no_proxy`。
+  - 修复 Anthropic 混排 `tool_result`/`tool_use`/`text` 顺序、未开块调用被清、合成 ID 碰撞与流式 `Content-Length` 截断；统一 `resolve_backend_bearer` 覆盖聊天、快捷测速、遥测与用量轮询。
+  - 修复 Strata 脚本 `idle_unload` 分钟/秒 60 倍错位、移除退役 `--set lazy-load=1`、按 shape 过滤 Inkling 专属 flag、补齐 `effort` 分 shape 与 `--mtp auto` 全调用点、保留行尾续行符。
+  - 修复跨平台细节：Windows 下 `.sh` 副本保持 LF 与 `sh_quote_arg`、统一 `strip_win_extended_prefix` 处理 `\\?\UNC\`、Unix `cut -c` 改 UTF-8 安全截断、macOS `detached_cmd` `process_group(0)`、Linux `physical_cores()` 与 `lan_ips()` 回退、`amdhip64*.dll` 排序、`nvidia-smi` 右对齐、通用分片与 `Model-1-of-10.gguf`。
+- **UI、调参、国际化与测试 (`src/ui/**`, `lang/en.json`)**：
+  - 修复 Strata 监控 HTTP 轮询快照丢失（`strata_probe_seq`）、`total_model_file_size` 统一与显存双计、聊天重新生成预校验、模型改名/脚本改分类迁移 `chat_store`、拖放错误/busy 守卫、`QuickChatDone.is_bench` 隔离、倒计时重绘、`model_strata` 自动保存与 `ignored` 提示、引擎更新写配置失败保留状态、以及 `CardSig` 高度键。
+  - `lang/en.json` 补齐 45 条新增英文译文；新增 38 条回归单测（`cargo test --offline --bin ai-launcher`: **478 passed / 0 failed / 1 ignored**，`cargo clippy --offline --all-targets -- -D warnings`: 0 警告）。
+
+### English
+
+#### 4-Round Deep Audit & Hardening
+- **Security & Auth (`src/config.rs`, `src/proc.rs`, `src/wrap.rs`, `src/router.rs`, `src/router_anthropic.rs`, `src/engine.rs`, `src/update.rs`, `src/system/update_net.rs`, `src/script/launch/{script_run,export}.rs`)**:
+  - Removed predictable fallback in `generate_router_api_key` (fails closed); hardened Windows `.cmd`/`.bat` handling (`/d /v:off`, metacharacter checks, refuse unsafe paths in `script_run.rs`); wrote exported `.sh` and `.lan/` copies with mode `0o700` on Unix.
+  - Narrowed router & Anthropic `/v1/messages` CORS to same-origin/loopback (`http(s)://` only, rejecting userinfo `@` and invalid ports); validated `Host` in local mode against DNS rebinding; enforced `/v1/*` proxy allowlist and traversal blocking; served `GET /v1/models/<id>` from snapshot and returned 404 for unmatched routes instead of cold-starting a default model.
+  - Made engine updater SHA-256 checks fail-closed; added `--proto =https --proto-redir =https` and GitHub host allowlists across Unix/Windows update paths; added archive zip/tar path-traversal and symlink checks; moved staging to private directories with symlink rejection.
+- **Concurrency, Lifecycle & Data Safety (`src/ui/panels/{tools,strata_monitor,bg_results,actions,mod}.rs`, `src/script/{process,metrics}.rs`, `src/script/launch/{direct,stop,script_run}.rs`, `src/main.rs`)**:
+  - Added pre/post-hash metadata and identity verification in hardlink dedupe (TOCTOU fix), Windows single-handle `SetFileInformationByHandle` delete, unified `file_index != 0` / `nlinks >= 2` checks, group preservation when `keep_src` is external, scan/compare/dedupe mutexes, reserved NTFS name rejection, and full SHA-256 verification for companion dedupe.
+  - Fixed Linux `/proc/<pid>/stat` `starttime` index (`.nth(18) → .nth(19)`); recorded script PIDs immediately after spawn; serialized `launch_pids`/`overrides` disk writes; changed `kill_pid_tree` to return `Result<(), String>`; guarded `stop_*` with `launch_serial_lock` (`stop_script_unlocked` internally); prioritized `kill_all_owned_pids()` in `App::drop`.
+  - Added per-backend `in_flight`/generation draining before model switch (503 if still busy), short poll loops checking `stop_flag` on streaming proxies, automatic router pause during tuning/benchmark/update jobs, and RAII + generation guards on Strata SSE telemetry threads.
+  - Unified `si != 0` and temp-link atomic swap/rollback across shard & PLE staging; moved Strata temporary JSON configs to private unique files and propagated write errors.
+- **Networking, Proxy, Protocols & Parsing (`src/model_hub.rs`, `src/script/{metrics,companions,comfy}.rs`, `src/router_anthropic.rs`, `src/system/{env,proc_gpu,update_net}.rs`, `src/script/tune/{mod,gguf,strata_cfg}.rs`)**:
+  - Required complete response bodies and a 3s deadline in `http_get_auth_status` to prevent truncated Prometheus reads from double-counting `usage.json`; surfaced stream errors in `quick_chat_bench_stream` and HTTP 200 error bodies in `openai_to_anthropic_response`; accepted bare `\n` in `decode_chunked_body_bytes` without discarding decoded output.
+  - Narrowed `is_curl_range_retryable` to explicit HTTP 416 errors and added `--speed-limit 1024 --speed-time 60` in `model_hub.rs`; supported `user:pass@` proxy credentials on Windows PowerShell, disabled default proxy in direct mode, and cleared inherited `NO_PROXY`/`no_proxy`.
+  - Fixed Anthropic mixed `tool_result`/`tool_use`/`text` ordering, unopened pending tool preservation, synthetic ID collisions, and non-chunked stream `Content-Length` bounding; unified `resolve_backend_bearer` across chat, quick bench, telemetry, and usage polling.
+  - Fixed 60× `idle_unload` minutes/seconds mismatch in Strata script tuning, stopped writing retired `--set lazy-load=1`, filtered Inkling-only flags by shape, completed shape-aware `effort` and `--mtp auto` paths, and preserved attached trailing continuations.
+  - Fixed cross-platform bugs: LF + `sh_quote_arg` for `.sh` copies on Windows, unified `strip_win_extended_prefix` for `\\?\UNC\`, UTF-8-safe progress truncation in Unix Strata installer, macOS `process_group(0)`, Linux `physical_cores()` and `lan_ips()` fallbacks, `amdhip64*.dll` sorting, right-anchored `nvidia-smi` CSV, generic shard scoring, and unpadded `Model-1-of-10.gguf`.
+- **UI, Tuning, i18n & Tests (`src/ui/**`, `lang/en.json`)**:
+  - Fixed dropped HTTP-polled Strata snapshots (`strata_probe_seq`), local-only `m.file_size` and VRAM double-counting, chat regenerate pre-validation, `chat_store` rename/move migration, drag-and-drop message/busy guards, `QuickChatDone.is_bench` separation, timed-confirm repaints, `model_strata` autosave validation and `ignored` surfacing, engine apply retry/error handling, and `CardSig` height keys.
+  - Added 45 missing English translations to `lang/en.json`; added 38 regression tests (`cargo test --offline --bin ai-launcher`: **478 passed / 0 failed / 1 ignored**, `cargo clippy --offline --all-targets -- -D warnings`: 0 warnings).
+
+---
+
 ## [v1.5.16] - 2026-12-27
 
 ### 简体中文

@@ -38,3 +38,7 @@ launch_pids.json
 
 # 本地 agent 会话（本机状态，不上传）
 /.pi/
+
+# 独立的 Tauri / Web 实验线（不属于 Rust 主线，禁止误并入）
+/src-tauri/
+/web/

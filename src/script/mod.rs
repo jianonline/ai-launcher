@@ -34,6 +34,48 @@ use tune::{estimate_ctx, parse_bench_tg};
 /// 脚本目录（相对可执行文件所在目录）
 pub const SCRIPTS_DIR: &str = "scripts";
 
+/// 去掉 Windows 扩展路径前缀：大小写不敏感把 `\\?\UNC\server\share\...` 还原为 `\\server\share\...`，
+/// 其余 `\\?\` 直接剥离；非扩展路径原样返回。
+pub(crate) fn strip_win_extended_prefix(s: &str) -> String {
+    if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        format!(r"\\{}", &s[8..])
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// 判断是否为 Windows NTFS 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`，含带扩展名）。
+pub(crate) fn is_win_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim().to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// 当前平台可识别的脚本扩展名，按优先级排列。
 /// Windows 只认 .bat：从 Linux 侧带过来的 .sh 已弃用，模型改用「模型库」直接管理。
 pub fn script_exts() -> &'static [&'static str] {
@@ -1103,6 +1145,60 @@ pub fn check_script_paths(
     out
 }
 
+/// 按路径边界替换字符串，避免将 `C:\old\llama` 误替换进 `C:\old\llama2\bin` 或 `C:\old\llama-bak`。
+fn replace_path_boundary_aware(text: &str, needle: &str, replacement: &str) -> (String, bool) {
+    if needle.is_empty() {
+        return (text.to_string(), false);
+    }
+    let needle_ends_sep = needle.ends_with('\\') || needle.ends_with('/');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut offset = 0usize;
+    let mut changed = false;
+    while let Some(rel) = rest.find(needle) {
+        let abs_start = offset + rel;
+        let abs_end = abs_start + needle.len();
+        let left_ok = text[..abs_start].chars().next_back().is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '=' | ',' | ';' | ':' | '(' | ')')
+        });
+        let right_ok = needle_ends_sep
+            || text[abs_end..].chars().next().is_none_or(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '\\'
+                            | '"'
+                            | '\''
+                            | '`'
+                            | ','
+                            | ';'
+                            | ':'
+                            | ')'
+                            | '='
+                            | '&'
+                            | '|'
+                            | '>'
+                            | '<'
+                            | '^'
+                    )
+            });
+        out.push_str(&rest[..rel]);
+        if left_ok && right_ok {
+            out.push_str(replacement);
+            changed = true;
+        } else {
+            out.push_str(needle);
+        }
+        rest = &rest[rel + needle.len()..];
+        offset = abs_end;
+    }
+    if !changed {
+        return (text.to_string(), false);
+    }
+    out.push_str(rest);
+    (out, true)
+}
+
 /// 按 check_script_paths 的结果改脚本：把失效路径换成设置里的新路径。
 /// 保留原来的换行风格（.bat 必须 CRLF），并先写一份 .bak；若原路径指向可执行文件，保留其文件名后缀。
 pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Result<usize> {
@@ -1129,8 +1225,9 @@ pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Resul
                 }
             }
         }
-        if fixed.contains(&it.path) {
-            fixed = fixed.replace(&it.path, &to);
+        let (next, changed) = replace_path_boundary_aware(&fixed, &it.path, &to);
+        if changed {
+            fixed = next;
             n += 1;
         }
     }
@@ -1196,7 +1293,7 @@ pub(crate) fn read_script_text(path: &Path) -> Option<String> {
 
 /// 改写守门：原文件不是 UTF-8 就拒绝写入。
 /// 有损解码后的文本写回，会把原文里的中文注释/名称永久变成 `�`。
-fn ensure_utf8_script(path: &Path) -> std::io::Result<()> {
+pub(in crate::script) fn ensure_utf8_script(path: &Path) -> std::io::Result<()> {
     let bytes = std::fs::read(path)?;
     if std::str::from_utf8(&bytes).is_err() {
         return Err(std::io::Error::new(
@@ -1252,7 +1349,12 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
     };
     let new_line = format!("{} {} {}", prefix, key, clean.trim());
 
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let (has_bom, body) = match content.strip_prefix('\u{FEFF}') {
+        Some(rest) => (true, rest),
+        None => (false, content.as_str()),
+    };
+
+    let mut lines: Vec<String> = body.lines().map(|l| l.to_string()).collect();
     let mut replaced = false;
     for line in lines.iter_mut() {
         let trimmed = line.trim();
@@ -1278,8 +1380,11 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
         lines.insert(at, new_line);
     }
     // 保持原文件的换行风格：Windows 的 .bat 写成纯 LF 会被 cmd 按块撕行
-    let sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
-    let text = lines.join(sep) + sep;
+    let sep = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut text = lines.join(sep) + sep;
+    if has_bom {
+        text.insert(0, '\u{FEFF}');
+    }
     ensure_utf8_script(path)?;
     crate::config::atomic_write(path, text.as_bytes())
 }
@@ -1796,8 +1901,10 @@ pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
     let cmd = {
         let low = bin.to_ascii_lowercase();
         if low.ends_with(".cmd") || low.ends_with(".bat") {
-            if args.iter().any(|a| crate::proc::has_win_cmd_meta(a)) {
-                return crate::i18n::t("参数包含不安全的批处理元字符（& | ^ % ! < > \" 或换行），已拒绝执行").to_string();
+            if crate::proc::has_win_cmd_meta(bin)
+                || args.iter().any(|a| crate::proc::has_win_cmd_meta(a))
+            {
+                return crate::i18n::t("引擎路径或参数包含不安全的批处理元字符（& | ^ % ! < > \" 或换行），已拒绝执行").to_string();
             }
             crate::proc::win_cmd_batch(bin, args)
         } else {
@@ -1959,5 +2066,66 @@ pub fn find_existing_script_for_strata_json<'a>(
                 paths_match_config(&sc_canon, &target)
             })
     })
+}
+
+#[cfg(test)]
+mod batch_b_script_tests {
+    use super::*;
+
+    #[test]
+    fn test_replace_path_boundary_aware() {
+        let (out, changed) = replace_path_boundary_aware(
+            r#"set "A=C:\old\llama\bin" & set "B=C:\old\llama2\bin" & set "C=C:\old\llama-bak""#,
+            r"C:\old\llama",
+            r"D:\new\llama",
+        );
+        assert!(changed);
+        assert_eq!(
+            out,
+            r#"set "A=D:\new\llama\bin" & set "B=C:\old\llama2\bin" & set "C=C:\old\llama-bak""#
+        );
+
+        let (out2, changed2) = replace_path_boundary_aware(
+            r#"C:\old\llama2\bin C:\old\llama_copy"#,
+            r"C:\old\llama",
+            r"D:\new\llama",
+        );
+        assert!(!changed2);
+        assert_eq!(out2, r#"C:\old\llama2\bin C:\old\llama_copy"#);
+
+        let (out3, changed3) = replace_path_boundary_aware(
+            r#"C:\old\llama\bin"#,
+            r"C:\old\llama\",
+            r"D:\new\llama\",
+        );
+        assert!(changed3);
+        assert_eq!(out3, r#"D:\new\llama\bin"#);
+    }
+
+    #[test]
+    fn test_set_meta_preserves_single_leading_bom() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-launcher-set-meta-bom-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let bat = dir.join("test.bat");
+        std::fs::write(&bat, "\u{FEFF}@echo off\r\necho hi\r\n").unwrap();
+        set_meta(&bat, "@name", "Demo").unwrap();
+        let bat_out = std::fs::read_to_string(&bat).unwrap();
+        assert!(bat_out.starts_with("\u{FEFF}@echo off\r\nrem @name Demo\r\n"), "{bat_out:?}");
+        assert_eq!(bat_out.matches('\u{FEFF}').count(), 1, "{bat_out:?}");
+
+        let sh = dir.join("test.sh");
+        std::fs::write(&sh, "\u{FEFF}# @port 8092\nexec echo hi\n").unwrap();
+        set_meta(&sh, "@port", "9092").unwrap();
+        let sh_out = std::fs::read_to_string(&sh).unwrap();
+        assert!(sh_out.starts_with("\u{FEFF}# @port 9092\nexec echo hi\n"), "{sh_out:?}");
+        assert_eq!(sh_out.matches('\u{FEFF}').count(), 1, "{sh_out:?}");
+        assert_eq!(sh_out.matches("@port").count(), 1, "{sh_out:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

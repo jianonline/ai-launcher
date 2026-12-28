@@ -1161,8 +1161,15 @@ impl App {
                     }
                     if eng.eq_ignore_ascii_case("strata") {
                         np.qwen4_route.clear();
+                        let shape = script::identify_strata_model(m)
+                            .map(|si| si.shape)
+                            .unwrap_or_default();
                         np.reasoning_effort =
-                            model_store::normalize_strata_effort_str(&np.reasoning_effort);
+                            model_store::normalize_effort_for_strata_shape(
+                                &np.reasoning_effort,
+                                &shape,
+                            )
+                            .unwrap_or_default();
                     }
                     m.params = np;
                     if m.llama_profile.is_some() || m.strata_profile.is_some() {

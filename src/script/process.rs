@@ -62,9 +62,18 @@ fn load_overrides() -> std::collections::HashMap<String, String> {
         .unwrap_or_default()
 }
 
-fn save_overrides(g: &std::collections::HashMap<String, String>) {
+fn overrides_write_lock() -> &'static std::sync::Mutex<()> {
+    static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn save_overrides() {
+    let _write_guard = overrides_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let snap = overrides().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let p = overrides_file();
-    if let Ok(t) = serde_json::to_string_pretty(g) {
+    if let Ok(t) = serde_json::to_string_pretty(&snap) {
         let _ = crate::config::atomic_write(&p, t.as_bytes());
     }
 }
@@ -120,7 +129,7 @@ pub fn launch_in_flight(key: &str) -> bool {
 ///
 /// `start_ref` 是记录时的进程启动身份（创建时间类指纹）：杀进程前重新查一次，
 /// 两者不一致说明 PID 已被系统复用给了无关进程，必须拒绝误杀。
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct LaunchPidRec {
     pid: u32,
     #[serde(default)]
@@ -162,8 +171,20 @@ fn load_launch_pids() -> std::collections::HashMap<String, LaunchPidRec> {
         .collect()
 }
 
-fn save_launch_pids(g: &std::collections::HashMap<String, LaunchPidRec>) {
-    if let Ok(t) = serde_json::to_string_pretty(g) {
+fn launch_pids_write_lock() -> &'static std::sync::Mutex<()> {
+    static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn save_launch_pids() {
+    let _write_guard = launch_pids_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let snap = launch_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Ok(t) = serde_json::to_string_pretty(&snap) {
         let _ = crate::config::atomic_write(&launch_pids_file(), t.as_bytes());
     }
 }
@@ -217,20 +238,24 @@ fn process_start_ref(pid: u32) -> Option<String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        // /proc/<pid>/stat 的第 22 字段 starttime；comm 可能含空格，取最后一个 ')' 之后，
-        // 该段从第 3 字段 state 开始，故 starttime 是其后第 19 个 token（下标 18）。
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
-        let after = stat.rsplit_once(')')?.1;
-        after
-            .split_whitespace()
-            .nth(18)
-            .map(|s| s.to_string())
+        parse_linux_stat_starttime(&stat)
     }
+}
+
+/// 解析 Linux `/proc/<pid>/stat` 的第 22 字段 `starttime`（1-based）；
+/// `comm`（第 2 字段）可能含空格或 `)`，故取最后一个 `)` 之后再分割。
+/// 该段从第 3 字段 `state`（下标 0）开始，第 21 字段 `itrealvalue` 是下标 18，
+/// 因此第 22 字段 `starttime` 是下标 19（`.nth(19)`）。
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn parse_linux_stat_starttime(stat: &str) -> Option<String> {
+    let after = stat.rsplit_once(')')?.1;
+    after.split_whitespace().nth(19).map(|s| s.to_string())
 }
 
 pub fn record_launch_pid(key: &str, pid: u32) {
     let start_ref = process_start_ref(pid).unwrap_or_default();
-    let snap = {
+    {
         let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
         g.insert(
             key.to_string(),
@@ -239,18 +264,18 @@ pub fn record_launch_pid(key: &str, pid: u32) {
                 start_ref,
             },
         );
-        g.clone()
-    };
-    save_launch_pids(&snap);
+    }
+    save_launch_pids();
 }
 
 pub fn clear_launch_pid(key: &str) {
-    let snap = {
-        let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
-        g.remove(key).map(|_| g.clone())
-    };
-    if let Some(s) = snap {
-        save_launch_pids(&s);
+    let changed = launch_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key)
+        .is_some();
+    if changed {
+        save_launch_pids();
     }
 }
 
@@ -305,23 +330,58 @@ pub(super) fn collect_descendant_pids(root_pid: u32, ps_pid_ppid: &str) -> Vec<u
 }
 
 /// 按 PID 精准结束进程（及其子进程树），避免按镜像名 `taskkill /IM` 误杀外部同名进程。
-pub fn kill_pid_tree(pid: u32) {
+/// 进程已不存在时视为成功（`Ok(())`）；仍存活或权限不足/超时时返回 `Err`。
+pub fn kill_pid_tree(pid: u32) -> Result<(), String> {
     if pid == 0 || pid == std::process::id() {
-        return;
+        return Ok(());
     }
     #[cfg(target_os = "windows")]
     {
+        if !pid_alive(pid) {
+            invalidate_launch_pid_cache(pid);
+            invalidate_port_cache();
+            return Ok(());
+        }
         let mut cmd = crate::proc::hidden(sys_tool("taskkill"));
         cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
-        let _ = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(5), false);
+        let (ok, out) =
+            crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(5), false);
+        let mut alive = pid_alive(pid);
+        for _ in 0..5 {
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            alive = pid_alive(pid);
+        }
+        invalidate_launch_pid_cache(pid);
+        invalidate_port_cache();
+        if !ok && alive {
+            let detail = out.trim();
+            return Err(if detail.is_empty() {
+                format!("结束进程 PID {} 失败", pid)
+            } else {
+                format!("结束进程 PID {} 失败：{}", pid, detail)
+            });
+        }
+        if alive {
+            return Err(format!("结束进程 PID {} 超时，进程仍在运行", pid));
+        }
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
+        if !pid_alive(pid) {
+            invalidate_launch_pid_cache(pid);
+            invalidate_port_cache();
+            return Ok(());
+        }
         // macOS 无 setsid，bash 脚本派生多层子进程时 `pkill -P` 只杀 1 层；
         // 通过 `ps -axo pid=,ppid=` 递归收集整棵子树后再统一 SIGTERM -> SIGKILL。
         let mut ps_cmd = crate::proc::hidden("ps");
         ps_cmd.args(["-axo", "pid=,ppid="]);
-        let (_, ps_out) = crate::system::run_cmd_timeout(ps_cmd, std::time::Duration::from_secs(3), false);
+        let (_, ps_out) =
+            crate::system::run_cmd_timeout(ps_cmd, std::time::Duration::from_secs(3), false);
         let mut targets = collect_descendant_pids(pid, &ps_out);
         targets.push(pid);
         let pid_args: Vec<String> = targets.iter().map(|p| p.to_string()).collect();
@@ -334,59 +394,107 @@ pub fn kill_pid_tree(pid: u32) {
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
+        let mut last_err = String::new();
         if targets.iter().any(|&p| pid_alive(p)) {
             let mut kill = crate::proc::hidden("kill");
             kill.arg("-KILL").args(&pid_args);
-            let _ = crate::system::run_cmd_timeout(kill, std::time::Duration::from_secs(3), false);
+            let (ok, out) =
+                crate::system::run_cmd_timeout(kill, std::time::Duration::from_secs(3), false);
+            if !ok {
+                last_err = out.trim().to_string();
+            }
+            for _ in 0..5 {
+                if targets.iter().all(|&p| !pid_alive(p)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
         }
+        let still_alive: Vec<u32> = targets.into_iter().filter(|&p| pid_alive(p)).collect();
+        invalidate_launch_pid_cache(pid);
+        invalidate_port_cache();
+        if !still_alive.is_empty() {
+            let list = still_alive
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(if last_err.is_empty() {
+                format!("结束进程树失败，以下 PID 仍在运行：{}", list)
+            } else {
+                format!("结束进程树失败（{}），以下 PID 仍在运行：{}", last_err, list)
+            });
+        }
+        Ok(())
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
+        if !pid_alive(pid) && !pgid_alive(pid) {
+            invalidate_launch_pid_cache(pid);
+            invalidate_port_cache();
+            return Ok(());
+        }
         let s = pid.to_string();
         let pg = format!("-{}", pid);
-        let run_quick = |prog: &str, args: &[&str]| {
+        let run_quick = |prog: &str, args: &[&str]| -> (bool, String) {
             let mut c = crate::proc::hidden(prog);
             c.args(args);
-            let _ = crate::system::run_cmd_timeout(c, std::time::Duration::from_secs(3), false);
+            crate::system::run_cmd_timeout(c, std::time::Duration::from_secs(3), false)
         };
         // Linux 引擎用 setsid 启动时 pid 即进程组长：先向进程组和直接子进程发 SIGTERM，
         // 等待期间同时检查进程组内是否仍有存活子进程（防止外壳 bash 先退出导致子引擎漏发 SIGKILL）
-        run_quick("kill", &["-TERM", "--", &pg]);
-        run_quick("pkill", &["-TERM", "-P", &s]);
-        run_quick("kill", &["-TERM", &s]);
+        let _ = run_quick("kill", &["-TERM", "--", &pg]);
+        let _ = run_quick("pkill", &["-TERM", "-P", &s]);
+        let _ = run_quick("kill", &["-TERM", &s]);
         for _ in 0..5 {
             if !pid_alive(pid) && !pgid_alive(pid) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
+        let mut last_err = String::new();
         if pid_alive(pid) || pgid_alive(pid) {
-            run_quick("kill", &["-KILL", "--", &pg]);
-            run_quick("pkill", &["-KILL", "-P", &s]);
-            run_quick("kill", &["-KILL", &s]);
+            let (ok_pg, out_pg) = run_quick("kill", &["-KILL", "--", &pg]);
+            let _ = run_quick("pkill", &["-KILL", "-P", &s]);
+            let (ok_p, out_p) = run_quick("kill", &["-KILL", &s]);
+            if !ok_p && !out_p.trim().is_empty() {
+                last_err = out_p.trim().to_string();
+            } else if !ok_pg && !out_pg.trim().is_empty() {
+                last_err = out_pg.trim().to_string();
+            }
+            for _ in 0..5 {
+                if !pid_alive(pid) && !pgid_alive(pid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
         }
+        let alive = pid_alive(pid) || pgid_alive(pid);
+        invalidate_launch_pid_cache(pid);
+        invalidate_port_cache();
+        if alive {
+            return Err(if last_err.is_empty() {
+                format!("结束进程 PID {} 失败，进程或进程组仍在运行", pid)
+            } else {
+                format!("结束进程 PID {} 失败：{}", pid, last_err)
+            });
+        }
+        Ok(())
     }
-    invalidate_launch_pid_cache(pid);
-    invalidate_port_cache();
 }
 
 /// 停止由本启动器记录的某个条目（脚本或模型库直启）对应的进程树，并清理其 PID 记录。
 /// 返回是否真的执行了 kill（PID 复用 / 进程已退出时不杀，只清记录）。
 pub fn kill_launch_pid(key: &str) -> bool {
-    let (rec, snap) = {
-        let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
-        let p = g.remove(key);
-        let s = if p.is_some() { Some(g.clone()) } else { None };
-        (p, s)
-    };
-    if let Some(s) = snap {
-        save_launch_pids(&s);
+    let rec = launch_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+    if rec.is_some() {
+        save_launch_pids();
     }
     match rec {
-        Some(p) if launch_pid_still_ours(&p) => {
-            kill_pid_tree(p.pid);
-            true
-        }
+        Some(p) if launch_pid_still_ours(&p) => kill_pid_tree(p.pid).is_ok(),
         _ => false,
     }
 }
@@ -402,8 +510,7 @@ fn kill_recorded_port_owner(key: &str) -> bool {
             let snap = crate::system::all_processes();
             let cmdline = super::launch::find_cmdline_for_pid(&snap, pid);
             if super::launch::is_killable_engine_proc(&pname, &cmdline, None) {
-                kill_pid_tree(pid);
-                return true;
+                return kill_pid_tree(pid).is_ok();
             }
         }
     }
@@ -436,7 +543,7 @@ fn collect_protected_ports(remaining_keys: &[String]) -> std::collections::HashS
 
 /// 停止由本启动器拉起的对话类脚本（scripts/llama 与 scripts/strata），避免统一路由冷启模型库模型时发生显存 OOM 或端口冲突。
 pub fn kill_owned_dialog_script_pids() -> bool {
-    let (pids, remaining_keys, snap) = {
+    let (pids, remaining_keys, changed) = {
         let candidates: Vec<String> = {
             let g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
             g.keys()
@@ -457,11 +564,11 @@ pub fn kill_owned_dialog_script_pids() -> bool {
             }
         }
         let remaining: Vec<String> = g.keys().cloned().collect();
-        let snap = if out.is_empty() { None } else { Some(g.clone()) };
-        (out, remaining, snap)
+        let changed = !out.is_empty();
+        (out, remaining, changed)
     };
-    if let Some(s) = snap {
-        save_launch_pids(&s);
+    if changed {
+        save_launch_pids();
     }
     let protected_ports = collect_protected_ports(&remaining_keys);
     let mut killed_any = false;
@@ -470,18 +577,23 @@ pub fn kill_owned_dialog_script_pids() -> bool {
         let port_protected = prev_port
             .as_deref()
             .is_some_and(|pt| protected_ports.contains(pt.trim()));
-        if launch_pid_still_ours(&rec) {
-            kill_pid_tree(rec.pid);
+        if launch_pid_still_ours(&rec) && kill_pid_tree(rec.pid).is_ok() {
             killed_any = true;
         }
         if !port_protected && kill_recorded_port_owner(&k) {
             killed_any = true;
         }
-        clear_port_override(&k);
-        clear_launch_mark(&k);
-        if !port_protected {
-            if let Some(pt) = prev_port {
-                metrics::set_port_api_key(&pt, "");
+        let replaced = launch_pids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&k);
+        if !replaced {
+            clear_port_override(&k);
+            clear_launch_mark(&k);
+            if !port_protected {
+                if let Some(pt) = prev_port {
+                    metrics::set_port_api_key(&pt, "");
+                }
             }
         }
     }
@@ -498,7 +610,7 @@ pub fn kill_owned_model_pids() {
 
 /// 清理本启动器拉起的模型库进程，但跳过 `keep_names` 中的常驻小模型（忽略大小写）。
 pub fn kill_owned_model_pids_except(keep_names: &[String]) {
-    let (pids, remaining_keys, snap) = {
+    let (pids, remaining_keys, changed) = {
         let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<String> = g
             .keys()
@@ -518,11 +630,11 @@ pub fn kill_owned_model_pids_except(keep_names: &[String]) {
             }
         }
         let remaining: Vec<String> = g.keys().cloned().collect();
-        let snap = if out.is_empty() { None } else { Some(g.clone()) };
-        (out, remaining, snap)
+        let changed = !out.is_empty();
+        (out, remaining, changed)
     };
-    if let Some(s) = snap {
-        save_launch_pids(&s);
+    if changed {
+        save_launch_pids();
     }
     let protected_ports = collect_protected_ports(&remaining_keys);
     for (k, rec) in pids {
@@ -531,16 +643,22 @@ pub fn kill_owned_model_pids_except(keep_names: &[String]) {
             .as_deref()
             .is_some_and(|pt| protected_ports.contains(pt.trim()));
         if launch_pid_still_ours(&rec) {
-            kill_pid_tree(rec.pid);
+            let _ = kill_pid_tree(rec.pid);
         }
         if !port_protected {
             kill_recorded_port_owner(&k);
         }
-        clear_port_override(&k);
-        clear_launch_mark(&k);
-        if !port_protected {
-            if let Some(pt) = prev_port {
-                metrics::set_port_api_key(&pt, "");
+        let replaced = launch_pids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&k);
+        if !replaced {
+            clear_port_override(&k);
+            clear_launch_mark(&k);
+            if !port_protected {
+                if let Some(pt) = prev_port {
+                    metrics::set_port_api_key(&pt, "");
+                }
             }
         }
     }
@@ -549,19 +667,17 @@ pub fn kill_owned_model_pids_except(keep_names: &[String]) {
 
 /// 退出程序时收尾：只杀由本启动器记录拉起的全部进程树，绝不误杀外部同名进程。
 pub fn kill_all_owned_pids() {
-    let (pids, snap) = {
+    let pids: Vec<(String, LaunchPidRec)> = {
         let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
-        let out: Vec<(String, LaunchPidRec)> = g.drain().collect();
-        let snap = if out.is_empty() { None } else { Some(g.clone()) };
-        (out, snap)
+        g.drain().collect()
     };
-    if let Some(s) = snap {
-        save_launch_pids(&s);
+    if !pids.is_empty() {
+        save_launch_pids();
     }
     for (k, rec) in pids {
         let prev_port = port_override_for(&k);
         if launch_pid_still_ours(&rec) {
-            kill_pid_tree(rec.pid);
+            let _ = kill_pid_tree(rec.pid);
         }
         if !k.starts_with("tune:") {
             kill_recorded_port_owner(&k);
@@ -745,21 +861,21 @@ pub fn script_key(s: &ModelScript) -> String {
 pub fn set_port_override(key: &str, port: &str) {
     let norm = super::normalize_port_token(port);
     let p = if norm.is_empty() { port.trim().to_string() } else { norm };
-    let snap = {
+    {
         let mut g = overrides().lock().unwrap_or_else(|e| e.into_inner());
         g.insert(key.to_string(), p);
-        g.clone()
-    };
-    save_overrides(&snap);
+    }
+    save_overrides();
 }
 
 pub fn clear_port_override(key: &str) {
-    let snap = {
-        let mut g = overrides().lock().unwrap_or_else(|e| e.into_inner());
-        g.remove(key).map(|_| g.clone())
-    };
-    if let Some(s) = snap {
-        save_overrides(&s);
+    let changed = overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key)
+        .is_some();
+    if changed {
+        save_overrides();
     }
 }
 
@@ -779,25 +895,29 @@ pub fn transfer_script_key(old: &str, new: &str) {
     if old == new {
         return;
     }
-    let pid_snap = {
+    let pid_changed = {
         let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
-        g.remove(old).map(|rec| {
+        if let Some(rec) = g.remove(old) {
             g.insert(new.to_string(), rec);
-            g.clone()
-        })
+            true
+        } else {
+            false
+        }
     };
-    if let Some(s) = pid_snap {
-        save_launch_pids(&s);
+    if pid_changed {
+        save_launch_pids();
     }
-    let port_snap = {
+    let port_changed = {
         let mut g = overrides().lock().unwrap_or_else(|e| e.into_inner());
-        g.remove(old).map(|port| {
+        if let Some(port) = g.remove(old) {
             g.insert(new.to_string(), port);
-            g.clone()
-        })
+            true
+        } else {
+            false
+        }
     };
-    if let Some(s) = port_snap {
-        save_overrides(&s);
+    if port_changed {
+        save_overrides();
     }
     let mut g = launch_marks().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = g.remove(old) {
@@ -1051,7 +1171,7 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
 /// 从命令行里抠出 `--port N` / `--port=N` / `-p N`。ComfyUI 这类脚本
 /// 可能同时起好几个实例（本机就有 8081 和 8188 两个），只按进程名判
 /// 会把「别人起的那个」算成自己的，于是别的脚本条目一律显示「加载中」。
-fn cmd_port(cmd: &str) -> Option<String> {
+pub(crate) fn cmd_port(cmd: &str) -> Option<String> {
     let t = tune::split_cmd_tokens(cmd);
     let mut found: Option<String> = None;
     for (i, raw_w) in t.iter().enumerate() {
@@ -1131,13 +1251,8 @@ fn extract_cli_config_arg(cmd: &str) -> Option<String> {
 /// 规范化配置路径（统一斜杠、去 `\\?\` 与多余引号），比较两个 `--config` 指向是否为同一配置文件。
 pub fn paths_match_config(script_cfg: &str, running_cfg: &str) -> bool {
     let norm = |p: &str| -> String {
-        let s = p
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .strip_prefix(r"\\?\")
-            .unwrap_or(p.trim().trim_matches('"').trim_matches('\''))
-            .replace('\\', "/");
+        let trimmed = p.trim().trim_matches('"').trim_matches('\'');
+        let s = crate::script::strip_win_extended_prefix(trimmed).replace('\\', "/");
         s.to_ascii_lowercase()
     };
     let a = norm(script_cfg);
@@ -1848,17 +1963,28 @@ pub fn model_loading(model: &crate::model_store::LlamaModel, procs: &str) -> boo
     let key = format!("m:{}", model.name);
     // 自愈：有记录的启动 PID 但已死、且已过 4 秒「在途」窗口、端口也未监听（上面
     // model_running==false 已保证）——说明引擎在 400ms 早退检测之后悄悄退出，mark 没有任何
-    // 路径清理。立即清掉 mark/override 并结束「加载中」，别让 UI 卡满 90 秒。
-    let has_dead_pid = {
+    // 路径清理。先克隆原记录再校验并加锁比对移除，避免 TOCTOU 误删并发刚写入的新启动记录。
+    let stale_rec = {
         let g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
-        g.contains_key(&key)
-    } && !launch_pid_alive(&key)
-        && !launch_in_flight(&key);
-    if has_dead_pid {
-        clear_launch_pid(&key);
-        clear_launch_mark(&key);
-        clear_port_override(&key);
-        return false;
+        g.get(&key).cloned()
+    };
+    if let Some(rec) = stale_rec {
+        if !launch_pid_still_ours_cached(&rec) && !launch_in_flight(&key) {
+            let removed = {
+                let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(&key) == Some(&rec) && !launch_in_flight(&key) {
+                    g.remove(&key).is_some()
+                } else {
+                    false
+                }
+            };
+            if removed {
+                save_launch_pids();
+                clear_launch_mark(&key);
+                clear_port_override(&key);
+                return false;
+            }
+        }
     }
     launch_pid_alive(&key) || launch_recent(&key)
 }
@@ -1925,6 +2051,45 @@ mod process_tests {
         assert_eq!(
             extract_cli_config_arg("python server.py --config /a.json --config /b.json").as_deref(),
             Some("/b.json")
+        );
+    }
+
+    #[test]
+    fn test_parse_linux_stat_starttime_skips_itrealvalue() {
+        // comm 含空格和括号；field 21 (itrealvalue) = 0；field 22 (starttime) = 987654321
+        let stat = "1234 (llama server (1)) S 1 1234 1234 0 -1 4194304 1234 0 0 0 100 50 0 0 20 0 8 0 987654321 1048576 256";
+        assert_eq!(
+            parse_linux_stat_starttime(stat).as_deref(),
+            Some("987654321")
+        );
+        // 缺少第 22 字段时安全返回 None
+        assert_eq!(
+            parse_linux_stat_starttime("1234 (proc) S 1 1234 1234 0 -1"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_strip_win_extended_prefix() {
+        assert_eq!(
+            crate::script::strip_win_extended_prefix(r"\\?\UNC\Server\Share\model.gguf"),
+            r"\\Server\Share\model.gguf"
+        );
+        assert_eq!(
+            crate::script::strip_win_extended_prefix(r"\\?\unc\server\share\cfg.json"),
+            r"\\server\share\cfg.json"
+        );
+        assert_eq!(
+            crate::script::strip_win_extended_prefix(r"\\?\D:\models\qwen.gguf"),
+            r"D:\models\qwen.gguf"
+        );
+        assert_eq!(
+            crate::script::strip_win_extended_prefix("/opt/models/qwen.gguf"),
+            "/opt/models/qwen.gguf"
+        );
+        assert_eq!(
+            crate::script::strip_win_extended_prefix(r"C:\models\qwen.gguf"),
+            r"C:\models\qwen.gguf"
         );
     }
 }

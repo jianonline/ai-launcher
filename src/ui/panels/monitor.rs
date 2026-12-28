@@ -876,7 +876,7 @@ impl App {
                                 "{} / {} ({:.1}%)",
                                 fmt_num(a),
                                 fmt_num(o),
-                                (a as f64 / o as f64) * 100.0
+                                (a.min(o) as f64 / o as f64) * 100.0
                             ),
                             _ => "—".to_string(),
                         };
@@ -973,12 +973,14 @@ impl App {
         }
 
         let sse_live = !self.strata_monitor_paused && self.strata_stream.is_connected_for(&target_key);
-        let snap_opt: Option<script::StrataSnapshot> = {
+        let (snap_opt, probe_seq_now): (Option<script::StrataSnapshot>, u64) = {
             let g = self.strata_cache.lock().unwrap_or_else(|e| e.into_inner());
-            match g.as_ref() {
+            let snap = match g.as_ref() {
                 Some((k, v)) if k == &target_key => Some(v.clone()),
                 _ => None,
-            }
+            };
+            let pseq = self.strata_probe_seq.load(std::sync::atomic::Ordering::Acquire);
+            (snap, pseq)
         };
 
         if running && !self.strata_monitor_paused {
@@ -989,14 +991,15 @@ impl App {
                         .as_ref()
                         .filter(|(k, _)| k == &target_key)
                         .map(|(_, t)| *t);
-                    let stream_seq = if sse_live {
-                        Some(self.strata_stream.seq())
+                    let (probe_seq, stream_seq) = if sse_live {
+                        (None, Some(self.strata_stream.seq()))
                     } else {
-                        None
+                        (Some(probe_seq_now), None)
                     };
                     self.strata_monitor_history.ingest(
                         &target_key,
                         probe_at,
+                        probe_seq,
                         stream_seq,
                         snap,
                         Instant::now(),
@@ -1651,15 +1654,33 @@ impl App {
                             snap.totals_drafts_accepted,
                         ) {
                             (Some(lo), Some(la), Some(to), Some(ta)) => (
-                                format!("{:.1}% ({}/{})", (la as f64 / lo as f64) * 100.0, fmt_num(la), fmt_num(lo)),
-                                Some(crate::tf!("累计 {}%", format!("{:.1}", (ta as f64 / to as f64) * 100.0))),
+                                format!(
+                                    "{:.1}% ({}/{})",
+                                    (la.min(lo) as f64 / lo as f64) * 100.0,
+                                    fmt_num(la),
+                                    fmt_num(lo)
+                                ),
+                                Some(crate::tf!(
+                                    "累计 {}%",
+                                    format!("{:.1}", (ta.min(to) as f64 / to as f64) * 100.0)
+                                )),
                             ),
                             (Some(lo), Some(la), _, _) => (
-                                format!("{:.1}% ({}/{})", (la as f64 / lo as f64) * 100.0, fmt_num(la), fmt_num(lo)),
+                                format!(
+                                    "{:.1}% ({}/{})",
+                                    (la.min(lo) as f64 / lo as f64) * 100.0,
+                                    fmt_num(la),
+                                    fmt_num(lo)
+                                ),
                                 None,
                             ),
                             (_, _, Some(to), Some(ta)) => (
-                                format!("{:.1}% ({}/{})", (ta as f64 / to as f64) * 100.0, fmt_num(ta), fmt_num(to)),
+                                format!(
+                                    "{:.1}% ({}/{})",
+                                    (ta.min(to) as f64 / to as f64) * 100.0,
+                                    fmt_num(ta),
+                                    fmt_num(to)
+                                ),
                                 None,
                             ),
                             _ => ("—".to_string(), None),
@@ -1763,6 +1784,11 @@ impl App {
                     } else {
                         "—".to_string()
                     };
+                    let reused_lbl = if snap.recent_requests.is_empty() {
+                        i18n::t("近期请求复用量").to_string()
+                    } else {
+                        crate::tf!("近期 {} 条请求复用量", snap.recent_requests.len())
+                    };
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(i18n::t("上次请求"))
@@ -1772,7 +1798,7 @@ impl App {
                         ui.label(egui::RichText::new(last_txt).size(12.0).color(th.text));
                         ui.add_space(12.0);
                         ui.label(
-                            egui::RichText::new(i18n::t("启动以来复用量"))
+                            egui::RichText::new(reused_lbl)
                                 .size(12.0)
                                 .color(th.text_weak),
                         );

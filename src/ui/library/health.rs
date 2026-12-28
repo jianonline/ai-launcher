@@ -258,8 +258,14 @@ pub(super) fn detect_strata_config_drift(
     {
         diffs.push("thinking");
     }
-    let norm_m_eff = model_store::normalize_strata_effort_str(&m.params.reasoning_effort);
-    let norm_sp_eff = model_store::normalize_strata_effort_str(&sp.effort);
+    let shape = script::identify_strata_model(m)
+        .map(|si| si.shape)
+        .unwrap_or_default();
+    let norm_m_eff =
+        model_store::normalize_effort_for_strata_shape(&m.params.reasoning_effort, &shape)
+            .unwrap_or_default();
+    let norm_sp_eff = model_store::normalize_effort_for_strata_shape(&sp.effort, &shape)
+        .unwrap_or_default();
     if !norm_m_eff.is_empty() && !norm_sp_eff.is_empty() && norm_m_eff != norm_sp_eff {
         diffs.push("effort");
     }
@@ -593,7 +599,7 @@ pub fn auto_fix_model_issue(
             if script::resolve_engine(m) == "strata" {
                 let mtp_cur = m.params.mtp.trim();
                 if !mtp_cur.is_empty()
-                    && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "on" | "off")
+                    && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "on" | "off" | "auto")
                 {
                     m.params.mtp.clear();
                     changed = true;
@@ -873,6 +879,30 @@ mod health_tests {
         assert!(!issues_ok
             .iter()
             .any(|i| i.kind == ModelHealthKind::MissingCompanion));
+
+        // 回归：Strata --mtp=auto 同样合法，审计不误报且一键修复不会误清空
+        let mut s_mtp_auto = LlamaModel {
+            name: "StrataMtpAuto".into(),
+            path: "/tmp/nonexistent-qwen4.gguf".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        s_mtp_auto.params.mtp = "auto".into();
+        s_mtp_auto.params.ple_gguf = "/tmp/definitely-missing-ple.gguf".into();
+        let issues_auto = audit_models(std::slice::from_ref(&s_mtp_auto), &[], None, &[], "");
+        let auto_iss = issues_auto
+            .iter()
+            .find(|i| i.kind == ModelHealthKind::MissingCompanion)
+            .expect("缺少 ple_gguf 应报伴随缺失")
+            .clone();
+        assert!(
+            !auto_iss.summary.contains("MTP"),
+            "mtp=auto 不应被误报为非法 MTP: {}",
+            auto_iss.summary
+        );
+        let mut auto_models = vec![s_mtp_auto];
+        assert!(auto_fix_model_issue(&mut auto_models, &active, &mut used, &auto_iss, ""));
+        assert_eq!(auto_models[0].params.mtp, "auto", "一键修复必须保留合法的 mtp=auto");
 
         // Round 6 回归：llama --cache-disk 指向不存在目录时检出 MissingCompanion 且自动修复会清空
         let mut l_cd = LlamaModel {

@@ -238,7 +238,8 @@ impl App {
                                 (!self.hub_selected_model.is_empty()
                                     || !self.hub_selected_vision.is_empty())
                                     && !hub_downloading
-                                    && !hub_fetching,
+                                    && !hub_fetching
+                                    && !bg_busy_hub,
                                 |ui| {
                                     theme::icon_button_sized(
                                         ui,
@@ -250,8 +251,8 @@ impl App {
                                 },
                             )
                             .inner
-                            .on_disabled_hover_text(if hub_downloading || hub_fetching {
-                                i18n::t("正在获取列表或下载中，请稍候")
+                            .on_disabled_hover_text(if hub_downloading || hub_fetching || bg_busy_hub {
+                                i18n::t("正在获取列表、下载或执行后台任务，请稍候")
                             } else {
                                 i18n::t("请先选择要下载的模型或视觉文件")
                             })
@@ -413,6 +414,8 @@ impl App {
                     self.set_msg(i18n::t("请先选择要下载的模型文件"), true);
                 } else if eff_dir.is_empty() {
                     self.set_msg(i18n::t("请先指定模型保存目录"), true);
+                } else if self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.set_msg(i18n::t("正在执行后台任务，请稍候再开始下载"), false);
                 } else if !self.hub_dl_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     if self.config.hub_download_dir != eff_dir {
                         let prev = self.config.hub_download_dir.clone();

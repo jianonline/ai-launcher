@@ -176,7 +176,10 @@ pub(super) fn parse_macos_ps(raw: &str) -> String {
             // 避免相对命令带绝对路径参数（如 `python3  python3 serve.py /a.gguf`）被 " /" 误切。
             if let Some(pos) = rest.find("  ") {
                 let cand = rest[..pos].trim();
-                if !cand.is_empty() && cand.len() <= 32 && !cand.contains(" -") {
+                let dup_first = cand
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(first, tail)| tail.trim_start().starts_with(first));
+                if !cand.is_empty() && cand.len() <= 32 && !cand.contains(" -") && !dup_first {
                     (cand, rest[pos..].trim_start())
                 } else {
                     fallback_split(rest)
@@ -1521,5 +1524,26 @@ pub fn all_processes() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod macos_ps_tests {
+    use super::parse_macos_ps;
+
+    #[test]
+    fn double_space_heuristic_rejects_duplicated_first_token() {
+        let ps = "  792 python3 python3 serve.py  arg2\n  793 Google Chrome He  /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n";
+        let parsed = parse_macos_ps(ps);
+        assert!(
+            parsed.contains("792|python3|python3 serve.py  arg2\n"),
+            "实际输出: {}",
+            parsed
+        );
+        assert!(
+            parsed.contains("793|Google Chrome He|/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n"),
+            "实际输出: {}",
+            parsed
+        );
+    }
 }
 

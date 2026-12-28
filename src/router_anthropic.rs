@@ -1,16 +1,71 @@
 //! Anthropic `/v1/messages` ↔ OpenAI `/v1/chat/completions` 轻量协议转译器（支持流式 SSE、思考块、图片与工具调用）。
 //! 让 Claude Code 等原生 Anthropic 协议客户端零代理直接接入本地 llama.cpp / Strata 模型。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static ANTH_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_ANTH_NON_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ANTH_HEADER_LINE_BYTES: usize = 64 * 1024;
 const MAX_ANTH_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const ANTH_STREAM_READ_POLL: Duration = Duration::from_secs(2);
+const ANTH_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct StoppableRead<'a, R> {
+    inner: R,
+    stop: &'a AtomicBool,
+    idle_timeout: Duration,
+    last_progress: Instant,
+}
+
+impl<'a, R> StoppableRead<'a, R> {
+    fn new(inner: R, stop: &'a AtomicBool, idle_timeout: Duration) -> Self {
+        Self {
+            inner,
+            stop,
+            idle_timeout,
+            last_progress: Instant::now(),
+        }
+    }
+}
+
+impl<R: Read> Read for StoppableRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "router stopped while reading upstream stream",
+                ));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => {
+                    self.last_progress = Instant::now();
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if self.last_progress.elapsed() >= self.idle_timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream stream idle timeout",
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
 
 /// 将 Anthropic `/v1/messages` 请求 JSON 转译为 OpenAI `/v1/chat/completions` 请求 JSON。
 /// 返回 `(openai_json_bytes, is_stream, requested_model)`。
@@ -49,6 +104,37 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
     }
 
     // 2. messages 转换（支持 text / image base64 / tool_use / tool_result）
+    // 预收集显式 id，避免合成 call_N 与显式 id 冲突；
+    // 省略 tool_use_id 的 tool_result 与未配对 tool_use 按 FIFO 配对，
+    // 避免显式乱序 tool_result 推动游标导致后续省略 id 的结果错位。
+    let mut next_synthetic_call: usize = 1;
+    let mut used_call_ids: HashSet<String> = HashSet::new();
+    if let Some(arr) = v.get("messages").and_then(|x| x.as_array()) {
+        for msg in arr {
+            if let Some(blocks) = msg.get("content").and_then(|x| x.as_array()) {
+                for b in blocks {
+                    let id_opt = match b.get("type").and_then(|x| x.as_str()) {
+                        Some("tool_use") => b.get("id").and_then(|x| x.as_str()),
+                        Some("tool_result") => b.get("tool_use_id").and_then(|x| x.as_str()),
+                        _ => None,
+                    };
+                    if let Some(id) = id_opt.filter(|s| !s.is_empty()) {
+                        used_call_ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut alloc_synthetic_id = |used: &mut HashSet<String>| -> String {
+        loop {
+            let id = format!("call_{}", next_synthetic_call);
+            next_synthetic_call += 1;
+            if used.insert(id.clone()) {
+                return id;
+            }
+        }
+    };
+    let mut unpaired_tool_call_ids: VecDeque<String> = VecDeque::new();
     if let Some(arr) = v.get("messages").and_then(|x| x.as_array()) {
         for msg in arr {
             let role = msg.get("role").and_then(|x| x.as_str()).unwrap_or("user");
@@ -119,7 +205,8 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                             .and_then(|x| x.as_str())
                             .filter(|s| !s.is_empty())
                             .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("call_{}", tool_calls.len() + 1));
+                            .unwrap_or_else(|| alloc_synthetic_id(&mut used_call_ids));
+                        unpaired_tool_call_ids.push_back(id.clone());
                         let args_str = match b.get("input") {
                             Some(v) if v.is_object() => v.to_string(),
                             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.clone(),
@@ -132,12 +219,23 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                         }));
                     }
                     "tool_result" => {
-                        let call_id = b
+                        let call_id = match b
                             .get("tool_use_id")
                             .and_then(|x| x.as_str())
                             .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("call_{}", tool_results.len() + 1));
+                        {
+                            Some(s) => {
+                                if let Some(pos) =
+                                    unpaired_tool_call_ids.iter().position(|x| x == s)
+                                {
+                                    unpaired_tool_call_ids.remove(pos);
+                                }
+                                s.to_string()
+                            }
+                            None => unpaired_tool_call_ids
+                                .pop_front()
+                                .unwrap_or_else(|| alloc_synthetic_id(&mut used_call_ids)),
+                        };
                         let mut res_text = match b.get("content") {
                             Some(serde_json::Value::String(s)) => s.clone(),
                             Some(serde_json::Value::Array(items)) => items
@@ -180,10 +278,10 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                 }
             }
 
-            if !tool_results.is_empty() {
-                messages.extend(tool_results);
-            }
-            if !text_parts.is_empty() || !tool_calls.is_empty() {
+            // OpenAI 要求：
+            // - assistant(tool_calls) 先于对应 tool 结果消息出现（兼容混排的 Anthropic assistant 消息）；
+            // - user 消息若混排 tool_result 与 text/image，则 tool 消息必须先于该 user 消息。
+            let msg_obj = if !text_parts.is_empty() || !tool_calls.is_empty() {
                 let mut m = serde_json::Map::new();
                 m.insert("role".into(), serde_json::Value::String(role.to_string()));
                 if has_image {
@@ -199,7 +297,24 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                 if !tool_calls.is_empty() {
                     m.insert("tool_calls".into(), serde_json::Value::Array(tool_calls));
                 }
-                messages.push(serde_json::Value::Object(m));
+                Some(serde_json::Value::Object(m))
+            } else {
+                None
+            };
+            if role == "assistant" {
+                if let Some(m) = msg_obj {
+                    messages.push(m);
+                }
+                if !tool_results.is_empty() {
+                    messages.extend(tool_results);
+                }
+            } else {
+                if !tool_results.is_empty() {
+                    messages.extend(tool_results);
+                }
+                if let Some(m) = msg_obj {
+                    messages.push(m);
+                }
             }
         }
     }
@@ -392,6 +507,25 @@ pub(crate) fn openai_to_anthropic_response(
 ) -> Result<Vec<u8>, String> {
     let v: serde_json::Value =
         serde_json::from_slice(openai_json).map_err(|e| format!("Invalid backend JSON: {}", e))?;
+    if let Some(err_val) = v.get("error").filter(|e| !e.is_null()) {
+        let msg = err_val
+            .get("message")
+            .and_then(|x| x.as_str())
+            .or_else(|| err_val.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        let err_type = err_val
+            .get("type")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return match err_type {
+            Some(t) => Err(format!("Upstream error ({}): {}", t, msg)),
+            None => Err(format!("Upstream error: {}", msg)),
+        };
+    }
     let id = v
         .get("id")
         .and_then(|x| x.as_str())
@@ -557,15 +691,9 @@ fn connect_and_post_openai(
 }
 
 /// 按 HTTP/1.1 `Transfer-Encoding: chunked` / `Content-Length` 精确读取响应体（Keep-Alive 友好，避免读到 EOF 挂死 600s）。
-fn read_http_body_framed<R: Read>(
-    mut reader: R,
-    mut left_over: Vec<u8>,
-    hdr_str: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let is_chunked = crate::router::headers_have_chunked(hdr_str);
-    // 兼容调用方传入「含状态行」或「仅响应头」两种格式：仅当首行以 HTTP/ 开头时跳过
-    let content_length = hdr_str
+/// 兼容调用方传入「含状态行」或「仅响应头」两种格式：仅当首行以 HTTP/ 开头时跳过。
+fn parse_content_length(hdr_str: &str) -> Option<usize> {
+    hdr_str
         .lines()
         .skip_while(|line| line.starts_with("HTTP/"))
         .find_map(|line| {
@@ -575,7 +703,17 @@ fn read_http_body_framed<R: Read>(
             } else {
                 None
             }
-        });
+        })
+}
+
+fn read_http_body_framed<R: Read>(
+    mut reader: R,
+    mut left_over: Vec<u8>,
+    hdr_str: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let is_chunked = crate::router::headers_have_chunked(hdr_str);
+    let content_length = parse_content_length(hdr_str);
     let mut body_buf: Vec<u8> = Vec::new();
     if is_chunked {
         let chained = std::io::Cursor::new(left_over).chain(&mut reader);
@@ -644,6 +782,7 @@ pub(crate) fn proxy_anthropic_non_stream(
     backend_port: &str,
     bearer: Option<&str>,
     req_model: &str,
+    allow_origin: Option<&str>,
 ) -> Result<u16, String> {
     let mut upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
     let mut raw_hdr = Vec::with_capacity(512);
@@ -702,9 +841,10 @@ pub(crate) fn proxy_anthropic_non_stream(
         })
         .to_string();
         let resp = format!(
-            "HTTP/1.1 {} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
             status_code,
             err_json.len(),
+            crate::router::cors_headers(allow_origin),
             err_json
         );
         let _ = client.write_all(resp.as_bytes());
@@ -712,10 +852,32 @@ pub(crate) fn proxy_anthropic_non_stream(
         return Ok(status_code);
     }
 
-    let anth_bytes = openai_to_anthropic_response(body_bytes, req_model)?;
+    let anth_bytes = match openai_to_anthropic_response(body_bytes, req_model) {
+        Ok(b) => b,
+        Err(msg) => {
+            let err_json = serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": msg
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
+                err_json.len(),
+                crate::router::cors_headers(allow_origin),
+                err_json
+            );
+            let _ = client.write_all(resp.as_bytes());
+            let _ = client.flush();
+            return Ok(502);
+        }
+    };
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        anth_bytes.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        anth_bytes.len(),
+        crate::router::cors_headers(allow_origin)
     );
     let _ = client.write_all(hdr.as_bytes());
     let _ = client.write_all(&anth_bytes);
@@ -826,9 +988,7 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
 
     let close_tool_blocks = |client: &mut W,
                              tool_blocks: &mut BTreeMap<usize, usize>,
-                             tool_id_to_oa_idx: &mut BTreeMap<String, usize>,
-                             pending_tool_ids: &mut BTreeMap<usize, String>,
-                             pending_tool_args: &mut BTreeMap<usize, (Vec<String>, usize)>|
+                             tool_id_to_oa_idx: &mut BTreeMap<String, usize>|
      -> bool {
         let mut idxs: Vec<usize> = tool_blocks.values().copied().collect();
         idxs.sort_unstable();
@@ -843,10 +1003,8 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
                 break;
             }
         }
+        tool_id_to_oa_idx.retain(|_, oa_idx| !tool_blocks.contains_key(oa_idx));
         tool_blocks.clear();
-        tool_id_to_oa_idx.clear();
-        pending_tool_ids.clear();
-        pending_tool_args.clear();
         ok
     };
 
@@ -904,13 +1062,7 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
                 if let Some(delta) = chunk.pointer("/choices/0/delta") {
                     if let Some(rc) = extract_non_empty_reasoning(delta) {
                         if !tool_blocks.is_empty()
-                            && !close_tool_blocks(
-                                client,
-                                &mut tool_blocks,
-                                &mut tool_id_to_oa_idx,
-                                &mut pending_tool_ids,
-                                &mut pending_tool_args,
-                            )
+                            && !close_tool_blocks(client, &mut tool_blocks, &mut tool_id_to_oa_idx)
                         {
                             client_alive = false;
                             break 'stream;
@@ -965,13 +1117,7 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
                         .filter(|s| !s.is_empty())
                     {
                         if !tool_blocks.is_empty()
-                            && !close_tool_blocks(
-                                client,
-                                &mut tool_blocks,
-                                &mut tool_id_to_oa_idx,
-                                &mut pending_tool_ids,
-                                &mut pending_tool_args,
-                            )
+                            && !close_tool_blocks(client, &mut tool_blocks, &mut tool_id_to_oa_idx)
                         {
                             client_alive = false;
                             break 'stream;
@@ -1209,13 +1355,7 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
         }
     }
     if client_alive && !tool_blocks.is_empty() {
-        client_alive = close_tool_blocks(
-            client,
-            &mut tool_blocks,
-            &mut tool_id_to_oa_idx,
-            &mut pending_tool_ids,
-            &mut pending_tool_args,
-        );
+        client_alive = close_tool_blocks(client, &mut tool_blocks, &mut tool_id_to_oa_idx);
     }
     if emitted_tool_use && stop_reason == "end_turn" {
         stop_reason = "tool_use";
@@ -1249,15 +1389,19 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
 }
 
 /// 流式 Anthropic `/v1/messages` SSE 代理转发：将后端 OpenAI SSE 实时翻译为 Anthropic SSE 事件流。
+/// 采用短读超时轮询 `stop` 标志，并追踪总空闲超时。
 pub(crate) fn proxy_anthropic_stream(
     client: &mut TcpStream,
     openai_body: &[u8],
     backend_port: &str,
     bearer: Option<&str>,
     req_model: &str,
+    allow_origin: Option<&str>,
+    stop: &AtomicBool,
 ) -> Result<u16, String> {
     let upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
-    let mut reader = BufReader::new(upstream);
+    let _ = upstream.set_read_timeout(Some(ANTH_STREAM_READ_POLL));
+    let mut reader = BufReader::new(StoppableRead::new(upstream, stop, ANTH_STREAM_IDLE_TIMEOUT));
     let mut line_bytes = Vec::with_capacity(256);
     let (status_code, resp_headers) = loop {
         let n_status = read_line_capped(&mut reader, &mut line_bytes, MAX_ANTH_HEADER_LINE_BYTES)
@@ -1307,9 +1451,10 @@ pub(crate) fn proxy_anthropic_stream(
         })
         .to_string();
         let resp = format!(
-            "HTTP/1.1 {} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
             status_code,
             err_json.len(),
+            crate::router::cors_headers(allow_origin),
             err_json
         );
         let _ = client.write_all(resp.as_bytes());
@@ -1319,15 +1464,20 @@ pub(crate) fn proxy_anthropic_stream(
     let is_chunked = crate::router::headers_have_chunked(&resp_headers);
     let mut body_reader: Box<dyn BufRead> = if is_chunked {
         Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
+    } else if let Some(cl) = parse_content_length(&resp_headers) {
+        Box::new(BufReader::new(reader.take(cl as u64)))
     } else {
         Box::new(reader)
     };
 
-    let sse_hdr = "HTTP/1.1 200 OK\r\n\
-                   Content-Type: text/event-stream; charset=utf-8\r\n\
-                   Cache-Control: no-cache\r\n\
-                   Access-Control-Allow-Origin: *\r\n\
-                   Connection: close\r\n\r\n";
+    let sse_hdr = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-cache\r\n\
+         {}\
+         Connection: close\r\n\r\n",
+        crate::router::cors_headers(allow_origin)
+    );
     if client.write_all(sse_hdr.as_bytes()).is_err() || client.flush().is_err() {
         return Ok(200);
     }
@@ -1441,7 +1591,17 @@ mod tests {
         let bp2 = bp.clone();
         let proxy_t = std::thread::spawn(move || {
             let (mut c, _) = front.accept().unwrap();
-            let code = proxy_anthropic_stream(&mut c, br#"{"model":"M1","stream":true}"#, &bp2, None, "M1").unwrap();
+            let stop = AtomicBool::new(false);
+            let code = proxy_anthropic_stream(
+                &mut c,
+                br#"{"model":"M1","stream":true}"#,
+                &bp2,
+                None,
+                "M1",
+                None,
+                &stop,
+            )
+            .unwrap();
             assert_eq!(code, 200);
         });
 
@@ -1605,7 +1765,17 @@ mod tests {
         let bp2 = bp.clone();
         let proxy_t = std::thread::spawn(move || {
             let (mut c, _) = front.accept().unwrap();
-            let code = proxy_anthropic_stream(&mut c, br#"{"model":"M1","stream":true}"#, &bp2, None, "M1").unwrap();
+            let stop = AtomicBool::new(false);
+            let code = proxy_anthropic_stream(
+                &mut c,
+                br#"{"model":"M1","stream":true}"#,
+                &bp2,
+                None,
+                "M1",
+                None,
+                &stop,
+            )
+            .unwrap();
             assert_eq!(code, 200);
         });
 
@@ -1930,5 +2100,133 @@ mod tests {
             let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
             assert_eq!(oa["reasoning_effort"], eff);
         }
+    }
+
+    #[test]
+    fn test_anthropic_mixed_tool_result_and_tool_use_order_and_id_pairing() {
+        // 同一条消息里 tool_use 与省略 id 的 tool_result 混排：assistant 必须排在 tool 结果之前
+        let req = serde_json::json!({
+            "model": "qwen",
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "name": "read_file", "input": {"path": "a.txt"}},
+                    {"type": "tool_result", "content": "first result"},
+                    {"type": "tool_use", "name": "write_file", "input": {"path": "b.txt"}},
+                    {"type": "tool_result", "content": "second result"}
+                ]
+            }]
+        });
+        let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req).unwrap()).unwrap();
+        let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+        let msgs = oa["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "实际消息: {}", oa["messages"]);
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msgs[0]["tool_calls"][1]["id"], "call_2");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "call_1");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "call_2");
+
+        // 即使 tool_result 文本上先于 tool_use，输出顺序仍须 assistant 在前
+        let reversed = serde_json::json!({
+            "model": "qwen",
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_result", "content": "first result"},
+                    {"type": "tool_use", "name": "read_file", "input": {"path": "a.txt"}}
+                ]
+            }]
+        });
+        let (oa_bytes, _, _) =
+            anthropic_to_openai_request(&serde_json::to_vec(&reversed).unwrap()).unwrap();
+        let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+        let msgs = oa["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[1]["role"], "tool");
+    }
+
+    #[test]
+    fn test_anthropic_user_mixed_tool_result_and_text_order() {
+        let req = serde_json::json!({
+            "model": "qwen",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_a", "name": "ping", "input": {}}]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "follow up"},
+                        {"type": "tool_result", "tool_use_id": "call_a", "content": "pong"}
+                    ]
+                }
+            ]
+        });
+        let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req).unwrap()).unwrap();
+        let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+        let msgs = oa["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "实际消息: {}", oa["messages"]);
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "call_a");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"], "follow up");
+    }
+
+    #[test]
+    fn test_anthropic_synthetic_id_no_collision_and_out_of_order_pairing() {
+        let req = serde_json::json!({
+            "model": "qwen",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "name": "first", "input": {}},
+                        {"type": "tool_use", "id": "call_1", "name": "second", "input": {}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_1", "content": "res_second"},
+                        {"type": "tool_result", "content": "res_first"}
+                    ]
+                }
+            ]
+        });
+        let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req).unwrap()).unwrap();
+        let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+        let msgs = oa["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "实际消息: {}", oa["messages"]);
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "call_2");
+        assert_eq!(msgs[0]["tool_calls"][1]["id"], "call_1");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "call_1");
+        assert_eq!(msgs[1]["content"], "res_second");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "call_2");
+        assert_eq!(msgs[2]["content"], "res_first");
+    }
+
+    #[test]
+    fn test_openai_to_anthropic_response_rejects_http_200_error_body() {
+        let body = br#"{"error":{"message":"context length exceeded"}}"#;
+        let err = openai_to_anthropic_response(body, "qwen").unwrap_err();
+        assert!(err.contains("context length exceeded"), "err={err}");
+
+        let typed = br#"{"error":{"type":"invalid_request_error","message":"bad prompt"}}"#;
+        let err2 = openai_to_anthropic_response(typed, "qwen").unwrap_err();
+        assert!(err2.contains("invalid_request_error"), "err2={err2}");
+        assert!(err2.contains("bad prompt"), "err2={err2}");
+
+        // error: null 不应误报为错误
+        let ok_null = br#"{"id":"chatcmpl-1","error":null,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
+        let out = openai_to_anthropic_response(ok_null, "qwen").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["content"][0]["text"], "ok");
     }
 }

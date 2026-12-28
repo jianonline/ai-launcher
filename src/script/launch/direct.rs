@@ -178,9 +178,9 @@ fn migrate_deprecated_llama_extra_flags(
 
 /// 清理用户 extra 参数中 Strata 已退役或失效的标志：
 /// - `--set STRATA_QWEN4_ON_MAIN=...`（0.2.34 退役）
-/// - `--effort medium` -> `--effort high`（0.2.37 移除 medium 档位）
+/// - `--effort` 按目标模型 shape 家族规范化（保留 Glimmer `medium`、DSV41 `none/medium/max`、NemoChonk `max`；主引擎/Qwen4 将 `medium` 归一为 `high`）
 /// - `--vram-reserve <N>`（已由 `--vram-reserve-mib` 取代）
-fn strip_retired_strata_extra_flags(tokens: Vec<String>) -> Vec<String> {
+fn strip_retired_strata_extra_flags(tokens: Vec<String>, shape: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
     while i < tokens.len() {
@@ -201,33 +201,32 @@ fn strip_retired_strata_extra_flags(tokens: Vec<String>) -> Vec<String> {
             }
         }
         if let Some(rest) = low.strip_prefix("--effort=") {
-            let mapped = match rest.trim() {
-                "none" => Some("off"),
-                "minimal" => Some("low"),
-                "medium" => Some("high"),
-                "max" => Some("xhigh"),
-                _ => None,
-            };
-            if let Some(ev) = mapped {
-                out.push(format!("--effort={}", ev));
-                i += 1;
-                continue;
+            if let Some(ev) = crate::model_store::normalize_effort_for_strata_shape(rest, shape) {
+                if ev.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if ev != rest.trim() {
+                    out.push(format!("--effort={}", ev));
+                    i += 1;
+                    continue;
+                }
             }
         }
         if low == "--effort" {
             if let Some(next) = tokens.get(i + 1) {
-                let mapped = match next.trim().to_ascii_lowercase().as_str() {
-                    "none" => Some("off"),
-                    "minimal" => Some("low"),
-                    "medium" => Some("high"),
-                    "max" => Some("xhigh"),
-                    _ => None,
-                };
-                if let Some(ev) = mapped {
-                    out.push("--effort".to_string());
-                    out.push(ev.to_string());
-                    i += 2;
-                    continue;
+                let nlow = next.trim().to_ascii_lowercase();
+                if let Some(ev) = crate::model_store::normalize_effort_for_strata_shape(&nlow, shape) {
+                    if ev.is_empty() {
+                        i += 2;
+                        continue;
+                    }
+                    if ev != nlow {
+                        out.push("--effort".to_string());
+                        out.push(ev);
+                        i += 2;
+                        continue;
+                    }
                 }
             }
         }
@@ -650,19 +649,6 @@ fn start_llama_direct_inner(
         _ => return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", raw_port)),
     };
     let p = &model.params;
-    let extra_has_shard = parse_extra_args(&p.extra)
-        .iter()
-        .any(|t| t == "--shard" || t.starts_with("--shard="));
-    let fallback_shard = stage_external_shards_into_model_dir(model, &global_model_dirs(), false)?;
-    let mut args = build_llama_direct_args(model, &port);
-    if !extra_has_shard {
-        if let Some(sh_fb) = fallback_shard {
-            if model.params.shard.trim().is_empty() {
-                args.push("--shard".into());
-                args.push(sh_fb);
-            }
-        }
-    }
 
     // 日志：写文件，UI 的「日志/速度」和运行指标（预填/解码）都靠它
     let log = model_log_path(model);
@@ -692,6 +678,20 @@ fn start_llama_direct_inner(
             port,
             port_owner(&port)
         ));
+    }
+
+    let extra_has_shard = parse_extra_args(&p.extra)
+        .iter()
+        .any(|t| t == "--shard" || t.starts_with("--shard="));
+    let fallback_shard = stage_external_shards_into_model_dir(model, &global_model_dirs(), false)?;
+    let mut args = build_llama_direct_args(model, &port);
+    if !extra_has_shard {
+        if let Some(sh_fb) = fallback_shard {
+            if model.params.shard.trim().is_empty() {
+                args.push("--shard".into());
+                args.push(sh_fb);
+            }
+        }
     }
 
     // 每次启动截断旧日志，文件被占用时再回退追加，避免丢失启动失败日志与运行指标
@@ -756,10 +756,14 @@ fn start_llama_direct_inner(
 }
 
 
-/// 路径比较规范化：去掉 `\\?\` 前缀与末尾分隔符，Windows 下统一反斜杠并转小写。
+/// 路径比较规范化：优先将 `\\?\UNC\` 改写为 `\\`，再去掉 `\\?\` 前缀与末尾分隔符，Windows 下统一反斜杠并转小写。
 pub fn norm_path_cmp(p: &str) -> String {
     let mut s = p.trim();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
+    let owned_unc;
+    if s.get(..8).is_some_and(|pfx| pfx.eq_ignore_ascii_case(r"\\?\unc\")) {
+        owned_unc = format!(r"\\{}", &s[8..]);
+        s = owned_unc.as_str();
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         s = rest;
     }
     let mut out = if cfg!(windows) {
@@ -1141,7 +1145,7 @@ pub(in crate::script) fn build_strata_config_server_args(
     global_key: &str,
 ) -> Vec<String> {
     let cfg_raw = cfg_path.display().to_string();
-    let cfg_clean = cfg_raw.strip_prefix(r"\\?\").unwrap_or(&cfg_raw).to_string();
+    let cfg_clean = crate::script::strip_win_extended_prefix(&cfg_raw);
     let mut args = vec![
         server_py.to_string(),
         "--engine".to_string(),
@@ -1277,8 +1281,10 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         "--yes".into(),
     ];
 
+    let si_now = super::tune::identify_strata_series_from_fields(&m.arch, "", &m.name, &m.path);
+    let shape_now = si_now.as_ref().map(|s| s.shape.as_str()).unwrap_or("");
     let extra_clean = m.params.extra.replace(['\r', '\n'], " ");
-    let mut extra_tokens = strip_retired_strata_extra_flags(parse_extra_args(&extra_clean));
+    let mut extra_tokens = strip_retired_strata_extra_flags(parse_extra_args(&extra_clean), shape_now);
     let has_user_family = extra_tokens
         .iter()
         .any(|t| t == "--family" || t.starts_with("--family="));
@@ -1301,17 +1307,80 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
             args.push(v.to_string());
         }
     };
-    let si_now = super::tune::identify_strata_series_from_fields(&m.arch, "", &m.name, &m.path);
-    let shape_now = si_now.as_ref().map(|s| s.shape.as_str()).unwrap_or("");
     let is_nemochonk = shape_now == "nemochonk";
-    if matches!(
+    let is_qwen4 = shape_now == "q4_lite"
+        || si_now.as_ref().and_then(|s| s.cli_family) == Some("qwen4-35b-a3b")
+        || m.arch.eq_ignore_ascii_case("qwen4exp_q4_lite");
+    let is_non_inkling_shape = matches!(
         shape_now,
-        "glimmer" | "dsv41" | "hy4" | "nemochonk" | "ling32" | "inkling2"
-    ) {
+        "glimmer" | "dsv41" | "hy4" | "nemochonk" | "ling32"
+    );
+    let allow_inkling_flags = !is_qwen4 && !is_non_inkling_shape;
+    let allow_kv_resident = !is_non_inkling_shape;
+    if is_non_inkling_shape || shape_now == "inkling2" {
         extra_tokens.retain(|t| {
             let low = t.to_ascii_lowercase();
             low != "--prompt-cache-spread" && !low.starts_with("--prompt-cache-spread=")
         });
+    }
+    if !allow_inkling_flags || !allow_kv_resident {
+        let should_drop_set_kv = |kv: &str| -> bool {
+            let d_ink = !allow_inkling_flags
+                && (kv.starts_with("kv-offload=")
+                    || kv == "kv-offload"
+                    || kv.starts_with("strata_ink_kv_prealloc=")
+                    || kv == "strata_ink_kv_prealloc");
+            let d_kvr =
+                !allow_kv_resident && (kv.starts_with("kv-resident=") || kv == "kv-resident");
+            d_ink || d_kvr
+        };
+        let mut kept: Vec<String> = Vec::with_capacity(extra_tokens.len());
+        let mut i = 0usize;
+        while i < extra_tokens.len() {
+            let low = extra_tokens[i].to_ascii_lowercase();
+            if !allow_inkling_flags
+                && matches!(
+                    low.as_str(),
+                    "--turbo" | "--turbo-max" | "--fast-kernels" | "--kv-prealloc"
+                )
+            {
+                i += 1;
+                continue;
+            }
+            if (!allow_inkling_flags && low.starts_with("--kv-offload="))
+                || (!allow_kv_resident && low.starts_with("--kv-resident="))
+            {
+                i += 1;
+                continue;
+            }
+            if (!allow_inkling_flags && low == "--kv-offload")
+                || (!allow_kv_resident && low == "--kv-resident")
+            {
+                if extra_tokens.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(rest) = low.strip_prefix("--set=") {
+                if should_drop_set_kv(rest) {
+                    i += 1;
+                    continue;
+                }
+            }
+            if low == "--set" {
+                if let Some(next) = extra_tokens.get(i + 1) {
+                    if should_drop_set_kv(&next.to_ascii_lowercase()) {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            kept.push(extra_tokens[i].clone());
+            i += 1;
+        }
+        extra_tokens = kept;
     }
     if let Some(kv) = sanitize_strata_kv_for_model(&m.params.kv, is_nemochonk) {
         args.push("--kv".into());
@@ -1389,26 +1458,30 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         }
     }
 
-    match m.params.turbo.trim().to_ascii_lowercase().as_str() {
-        "turbo" => args.push("--turbo".into()),
-        "turbo-max" => args.push("--turbo-max".into()),
-        _ => {}
-    }
-    if m.params.fast_kernels {
-        args.push("--fast-kernels".into());
+    if allow_inkling_flags {
+        match m.params.turbo.trim().to_ascii_lowercase().as_str() {
+            "turbo" => args.push("--turbo".into()),
+            "turbo-max" => args.push("--turbo-max".into()),
+            _ => {}
+        }
+        if m.params.fast_kernels {
+            args.push("--fast-kernels".into());
+        }
     }
     if m.params.deterministic {
         args.push("--deterministic".into());
     }
-    if m.params.kv_prealloc {
+    if allow_inkling_flags && m.params.kv_prealloc {
         args.push("--set".into());
         args.push("STRATA_INK_KV_PREALLOC=1".into());
     }
     // Strata 0.2.44 `runner.py` / `cli.py` 已无 `--set lazy-load=1`（仅支持运行配置 JSON 顶层 `"lazy_load": true` 或 `server.py --lazy`）
-    let kvo = m.params.kv_offload.trim();
-    if !kvo.is_empty() {
-        args.push("--set".into());
-        args.push(format!("kv-offload={}", kvo));
+    if allow_inkling_flags {
+        let kvo = m.params.kv_offload.trim();
+        if !kvo.is_empty() {
+            args.push("--set".into());
+            args.push(format!("kv-offload={}", kvo));
+        }
     }
     let idle = m.params.idle_unload.trim();
     if !idle.is_empty() {
@@ -1418,10 +1491,12 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
             args.push(format!("idle-unload={}", mins.saturating_mul(60)));
         }
     }
-    let kvr = m.params.kv_resident.trim();
-    if !kvr.is_empty() {
-        args.push("--set".into());
-        args.push(format!("kv-resident={}", kvr));
+    if allow_kv_resident {
+        let kvr = m.params.kv_resident.trim();
+        if !kvr.is_empty() {
+            args.push("--set".into());
+            args.push(format!("kv-resident={}", kvr));
+        }
     }
     // Strata 0.2.34 起不再注入 --set STRATA_QWEN4_ON_MAIN（已退役，仅保留 RAM 预留注入）
     let rk = m.params.ram_keep_gib.trim();
@@ -1469,6 +1544,79 @@ fn file_identity_and_links(p: &Path) -> Option<(u64, u64, u64)> {
         let _ = p;
         None
     }
+}
+
+enum LinkStageErr {
+    CreateFailed,
+    ReplaceFailed(std::io::Error),
+}
+
+/// 在目标目录内先创建临时硬链接（失败回退符号链接），再原子替换 `dst`（非 Unix 带 `.bak` 回滚），
+/// 避免替换失败时把原有链接删丢。
+fn replace_file_with_staged_link(
+    src: &Path,
+    dst: &Path,
+    model_dir: &Path,
+    has_existing_dst: bool,
+) -> Result<(), LinkStageErr> {
+    let fname = dst
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("link"));
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        fname,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_link = model_dir.join(&tmp_name);
+    let _ = std::fs::remove_file(&tmp_link);
+    let create_res = if std::fs::hard_link(src, &tmp_link).is_ok() {
+        Ok(())
+    } else {
+        #[cfg(target_os = "windows")]
+        let sym_res = std::os::windows::fs::symlink_file(src, &tmp_link);
+        #[cfg(not(target_os = "windows"))]
+        let sym_res = std::os::unix::fs::symlink(src, &tmp_link);
+        sym_res
+    };
+    if create_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_link);
+        return Err(LinkStageErr::CreateFailed);
+    }
+    let replace_res = if has_existing_dst {
+        #[cfg(unix)]
+        {
+            std::fs::rename(&tmp_link, dst)
+        }
+        #[cfg(not(unix))]
+        {
+            let bak_link = model_dir.join(format!("{tmp_name}.bak"));
+            let _ = std::fs::remove_file(&bak_link);
+            std::fs::rename(dst, &bak_link).and_then(|()| {
+                match std::fs::rename(&tmp_link, dst) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&bak_link);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let _ = std::fs::rename(&bak_link, dst);
+                        Err(e)
+                    }
+                }
+            })
+        }
+    } else {
+        std::fs::rename(&tmp_link, dst)
+    };
+    if let Err(e) = replace_res {
+        let _ = std::fs::remove_file(&tmp_link);
+        return Err(LinkStageErr::ReplaceFailed(e));
+    }
+    Ok(())
 }
 
 /// 当分片模型（`*-00001-of-0000N.gguf`）通过自动跨目录复用或用户手动指定挂载了其它目录下的分片时，
@@ -1557,17 +1705,18 @@ pub(in crate::script) fn stage_external_shards_into_model_dir(
         if let (Some((sv, si, _)), Some((dv, di, _))) =
             (file_identity_and_links(src), file_identity_and_links(&dst))
         {
-            if sv == dv && si == di {
+            if si != 0 && sv == dv && si == di {
                 continue;
             }
         }
+        let mut has_existing_dst = false;
         if let Ok(meta) = dst.symlink_metadata() {
             let is_link = meta.file_type().is_symlink();
             let multi_linked = file_identity_and_links(&dst)
-                .map(|(_, _, nlinks)| nlinks >= 2)
+                .map(|(_, si, nlinks)| si != 0 && nlinks >= 2)
                 .unwrap_or(false);
             if is_link || multi_linked {
-                let _ = std::fs::remove_file(&dst);
+                has_existing_dst = true;
             } else {
                 return Err(crate::tf!(
                     "目标分片位置已存在独立本地文件 {}，未覆写以保护数据；如需使用手动指定分片请先移走该文件或清除手动覆盖",
@@ -1575,12 +1724,9 @@ pub(in crate::script) fn stage_external_shards_into_model_dir(
                 ));
             }
         }
-        if std::fs::hard_link(src, &dst).is_err() {
-            #[cfg(target_os = "windows")]
-            let sym_res = std::os::windows::fs::symlink_file(src, &dst);
-            #[cfg(not(target_os = "windows"))]
-            let sym_res = std::os::unix::fs::symlink(src, &dst);
-            if sym_res.is_err() {
+        match replace_file_with_staged_link(src, &dst, model_dir, has_existing_dst) {
+            Ok(()) => {}
+            Err(LinkStageErr::CreateFailed) => {
                 if !is_strata && summary.total == 2 && s.index == 2 && legacy_sh.is_empty() {
                     fallback_shard = Some(src.display().to_string());
                     continue;
@@ -1590,6 +1736,14 @@ pub(in crate::script) fn stage_external_shards_into_model_dir(
                     format!("{:05}", s.index),
                     src.display(),
                     dst.display()
+                ));
+            }
+            Err(LinkStageErr::ReplaceFailed(e)) => {
+                return Err(crate::tf!(
+                    "无法将第 {} 分片链接到模型目录 {}：{}",
+                    format!("{:05}", s.index),
+                    dst.display(),
+                    e
                 ));
             }
         }
@@ -1628,24 +1782,45 @@ pub(in crate::script) fn stage_strata_ple_into_model_dir(
         return Ok(None);
     };
     let dst = model_dir.join(ple_fname);
-    if norm_path_cmp(&ple_src.to_string_lossy()) == norm_path_cmp(&dst.to_string_lossy())
-        || dst.is_file()
-    {
+    if norm_path_cmp(&ple_src.to_string_lossy()) == norm_path_cmp(&dst.to_string_lossy()) {
         return Ok(Some(dst));
     }
-    if dst.symlink_metadata().is_ok() && !dst.is_file() {
-        let _ = std::fs::remove_file(&dst);
+    if let (Some((sv, si, _)), Some((dv, di, _))) =
+        (file_identity_and_links(ple_src), file_identity_and_links(&dst))
+    {
+        if si != 0 && sv == dv && si == di {
+            return Ok(Some(dst));
+        }
     }
-    if std::fs::hard_link(ple_src, &dst).is_err() {
-        #[cfg(target_os = "windows")]
-        let sym_res = std::os::windows::fs::symlink_file(ple_src, &dst);
-        #[cfg(not(target_os = "windows"))]
-        let sym_res = std::os::unix::fs::symlink(ple_src, &dst);
-        if sym_res.is_err() {
+    let mut has_existing_dst = false;
+    if let Ok(meta) = dst.symlink_metadata() {
+        let is_link = meta.file_type().is_symlink();
+        let multi_linked = file_identity_and_links(&dst)
+            .map(|(_, si, nlinks)| si != 0 && nlinks >= 2)
+            .unwrap_or(false);
+        if is_link || multi_linked {
+            has_existing_dst = true;
+        } else {
+            return Err(crate::tf!(
+                "目标 PLE 位置已存在独立本地文件 {}，未覆写以保护数据；如需使用指定的 PLE 文件请先移走该文件或清除手动选择",
+                dst.display()
+            ));
+        }
+    }
+    match replace_file_with_staged_link(ple_src, &dst, model_dir, has_existing_dst) {
+        Ok(()) => {}
+        Err(LinkStageErr::CreateFailed) => {
             return Err(crate::tf!(
                 "无法将 PLE 文件链接到模型目录（可能跨盘或缺少符号链接权限）：请将 {} 放到同盘或手动复制到 {}",
                 ple_src.display(),
                 dst.display()
+            ));
+        }
+        Err(LinkStageErr::ReplaceFailed(e)) => {
+            return Err(crate::tf!(
+                "无法将 PLE 文件链接到模型目录 {}：{}",
+                dst.display(),
+                e
             ));
         }
     }
@@ -1731,6 +1906,109 @@ pub fn start_strata_direct_resident(
     )
 }
 
+fn strata_private_tmp_dir() -> std::io::Result<PathBuf> {
+    let base = crate::engine::appdata_dir();
+    let dir = if base.as_os_str().is_empty()
+        || base == Path::new("ai-launcher")
+        || base == Path::new("./ai-launcher")
+    {
+        std::env::temp_dir().join("ai-launcher-tmp")
+    } else {
+        base.join("tmp")
+    };
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+fn prune_stale_strata_tmp_cfgs(dir: &Path) {
+    let max_age = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(name_s) = name.to_str() else {
+            continue;
+        };
+        if !name_s.starts_with("ai-launcher-strata-") || !name_s.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_old = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > max_age);
+        if is_old {
+            let _ = std::fs::remove_file(ent.path());
+        }
+    }
+}
+
+fn create_strata_tmp_cfg(src: &Path, tag: &str, model_name: &str) -> std::io::Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = strata_private_tmp_dir()?;
+    prune_stale_strata_tmp_cfgs(&dir);
+    let safe_name: String = model_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    // 附加 FNV-1a 哈希，防止纯中文模型名全被清洗成 `___` 导致临时文件碰撞
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in model_name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_cfg = dir.join(format!(
+        "ai-launcher-strata-{}-{}-{:08x}-{}-{}-{}.json",
+        tag, safe_name, h as u32, pid, seq, nanos
+    ));
+    let data = std::fs::read(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp_cfg)?;
+    if let Err(e) = std::io::Write::write_all(&mut f, &data) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_cfg);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_cfg, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(tmp_cfg)
+}
+
 fn start_strata_direct_inner(
     strata_bin: &str,
     m: &crate::model_store::LlamaModel,
@@ -1760,7 +2038,6 @@ fn start_strata_direct_inner(
     {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
     }
-    let _ = stage_external_shards_into_model_dir(m, &global_model_dirs(), true)?;
     if matched_cfg.is_none() {
         let ple = m.params.ple_gguf.trim();
         if !ple.is_empty() && !std::path::Path::new(ple).is_file() {
@@ -1825,6 +2102,8 @@ fn start_strata_direct_inner(
         ));
     }
 
+    let _ = stage_external_shards_into_model_dir(m, &global_model_dirs(), true)?;
+
     let log = model_log_path(m);
     if let Some(parent) = std::path::Path::new(&log).parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1838,36 +2117,19 @@ fn start_strata_direct_inner(
     // Strata 0.2.34：Qwen4 全系固定走主引擎 strata，不再解析/注入 STRATA_QWEN4_ON_MAIN。
     let used_installed_cfg = matched_cfg.is_some();
     let json_api_key: Option<String>;
+    let mut created_tmp_cfg: Option<PathBuf> = None;
     let mut cmd = if let Some((cfg_path, (work_dir, python, server_py, jkey))) = matched_cfg {
         json_api_key = jkey;
-        let safe_tmp_tag = || -> (String, u32) {
-            let safe_name: String = m
-                .name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .take(40)
-                .collect();
-            // 附加 FNV-1a 哈希，防止纯中文模型名全被清洗成 `___` 导致临时文件碰撞
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in m.name.as_bytes() {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            (safe_name, h as u32)
-        };
         let mut eff_cfg_path = if override_cfg_params {
-            let (safe_name, h32) = safe_tmp_tag();
-            let tmp_cfg = std::env::temp_dir().join(format!(
-                "ai-launcher-strata-preset-{}-{:08x}.json",
-                safe_name, h32
-            ));
-            if std::fs::copy(&cfg_path, &tmp_cfg).is_ok() {
-                let sp = super::tune::model_params_to_strata_params(&m.params);
-                let _ = super::tune::save_strata_params_to_config(&tmp_cfg, &sp);
-                tmp_cfg
-            } else {
-                cfg_path.clone()
+            let tmp_cfg = create_strata_tmp_cfg(&cfg_path, "preset", &m.name)
+                .map_err(|e| crate::tf!("创建 Strata 临时配置失败：{}", e))?;
+            let sp = super::tune::model_params_to_strata_params(&m.params);
+            if let Err(e) = super::tune::save_strata_params_to_config(&tmp_cfg, &sp) {
+                let _ = std::fs::remove_file(&tmp_cfg);
+                return Err(crate::tf!("写入 Strata 临时覆盖参数失败：{}", e));
             }
+            created_tmp_cfg = Some(tmp_cfg.clone());
+            tmp_cfg
         } else {
             cfg_path.clone()
         };
@@ -1884,15 +2146,11 @@ fn start_strata_direct_inner(
                 || !super::tune::strata_config_tokenizer_is_valid(&eff_cfg_path)
                 || !super::tune::strata_config_args_are_compatible(&eff_cfg_path))
         {
-            let (safe_name, h32) = safe_tmp_tag();
-            let tmp_cfg = std::env::temp_dir().join(format!(
-                "ai-launcher-strata-cwd-{}-{:08x}.json",
-                safe_name, h32
-            ));
-            if std::fs::copy(&cfg_path, &tmp_cfg).is_ok() {
+            if let Ok(tmp_cfg) = create_strata_tmp_cfg(&cfg_path, "cwd", &m.name) {
                 let _ = super::tune::repair_stale_strata_config_cwd(&tmp_cfg, &work_dir);
                 let _ = super::tune::repair_missing_strata_config_tokenizer(&tmp_cfg);
                 let _ = super::tune::repair_incompatible_strata_config_args(&tmp_cfg);
+                created_tmp_cfg = Some(tmp_cfg.clone());
                 eff_cfg_path = tmp_cfg;
             }
         }
@@ -1902,12 +2160,8 @@ fn start_strata_direct_inner(
             super::tune::canonical_q4_lite_model_name_for_custom_cfg(&eff_cfg_path)
         {
             if eff_cfg_path == cfg_path {
-                let (safe_name, h32) = safe_tmp_tag();
-                let tmp_cfg = std::env::temp_dir().join(format!(
-                    "ai-launcher-strata-launch-{}-{:08x}.json",
-                    safe_name, h32
-                ));
-                if std::fs::copy(&cfg_path, &tmp_cfg).is_ok() {
+                if let Ok(tmp_cfg) = create_strata_tmp_cfg(&cfg_path, "launch", &m.name) {
+                    created_tmp_cfg = Some(tmp_cfg.clone());
                     eff_cfg_path = tmp_cfg;
                 }
             }
@@ -2002,6 +2256,9 @@ fn start_strata_direct_inner(
                 if let Ok(Some(st)) = child.try_wait() {
                     clear_launch_pid(&mkey);
                     clear_launch_mark(&mkey);
+                    if let Some(tmp) = created_tmp_cfg.take() {
+                        let _ = std::fs::remove_file(tmp);
+                    }
                     let tail = read_tail_lines(&log, 6);
                     let last = tail
                         .lines()
@@ -2058,7 +2315,12 @@ fn start_strata_direct_inner(
             );
             Ok(msg)
         }
-        Err(e) => Err(crate::tf!("启动失败：{}", e)),
+        Err(e) => {
+            if let Some(tmp) = created_tmp_cfg.take() {
+                let _ = std::fs::remove_file(tmp);
+            }
+            Err(crate::tf!("启动失败：{}", e))
+        }
     }
 }
 
@@ -2362,6 +2624,113 @@ mod launch_direct_tests {
         assert!(sargs.windows(2).any(|w| w[0] == "--effort" && w[1] == "low"), "{sargs:?}");
         assert!(sargs.iter().any(|a| a == "--effort=xhigh"), "{sargs:?}");
         assert!(!sargs.iter().any(|a| a.starts_with("--ple-gguf") || a.starts_with("--expert-profile") || a.starts_with("--ngram")), "{sargs:?}");
+    }
+
+    #[test]
+    fn test_norm_path_cmp_unc_prefix() {
+        let got = super::norm_path_cmp(r"\\?\UNC\Server\Share\a.gguf");
+        if cfg!(windows) {
+            assert_eq!(got, r"\\server\share\a.gguf");
+        } else {
+            assert_eq!(got, r"\\Server\Share\a.gguf");
+        }
+        let got_lower = super::norm_path_cmp(r"\\?\unc\Server\Share\a.gguf");
+        if cfg!(windows) {
+            assert_eq!(got_lower, r"\\server\share\a.gguf");
+        } else {
+            assert_eq!(got_lower, r"\\Server\Share\a.gguf");
+        }
+    }
+
+    #[test]
+    fn test_strata_direct_filters_inkling_only_flags_by_shape() {
+        let base_params = || ModelParams {
+            turbo: "turbo".into(),
+            fast_kernels: true,
+            kv_prealloc: true,
+            kv_offload: "auto".into(),
+            kv_resident: "32k".into(),
+            extra: "--turbo-max --fast-kernels --kv-prealloc --kv-offload cpu --kv-resident 16k --set kv-offload=auto --set kv-resident=8k --set STRATA_INK_KV_PREALLOC=1 --temp 0.6".into(),
+            ..Default::default()
+        };
+
+        // Qwen4: strip Inkling-only flags (structured + extra), keep --kv-resident
+        let qwen4 = LlamaModel {
+            name: "Qwen4-35B-A3B".into(),
+            path: "/models/Qwen4-35B-A3B.strata".into(),
+            engine: "strata".into(),
+            params: base_params(),
+            ..Default::default()
+        };
+        let qargs = build_strata_direct_args_with_key(&qwen4, "8195", false, "");
+        for forbidden in [
+            "--turbo",
+            "--turbo-max",
+            "--fast-kernels",
+            "--kv-prealloc",
+            "--kv-offload",
+        ] {
+            assert!(!qargs.iter().any(|a| a == forbidden), "Qwen4 must drop {forbidden}: {qargs:?}");
+        }
+        assert!(!qargs.iter().any(|a| a.starts_with("kv-offload=")), "{qargs:?}");
+        assert!(!qargs.iter().any(|a| a.starts_with("STRATA_INK_KV_PREALLOC")), "{qargs:?}");
+        assert!(qargs.iter().any(|a| a == "kv-resident=32k"), "Qwen4 keeps kv-resident: {qargs:?}");
+        assert!(qargs.windows(2).any(|w| w[0] == "--temp" && w[1] == "0.6"), "{qargs:?}");
+
+        // Non-Inkling shapes: Glimmer, DSV41, NemoChonk — strip Inkling-only AND --kv-resident
+        for (name, path) in [
+            ("Muse-Glimmer", "/models/muse-glimmer.strata"),
+            ("DeepSeek41", "/models/deepseek41.strata"),
+            ("NemoChonk", "/models/nemochonk.strata"),
+        ] {
+            let m = LlamaModel {
+                name: name.into(),
+                path: path.into(),
+                engine: "strata".into(),
+                params: base_params(),
+                ..Default::default()
+            };
+            let args = build_strata_direct_args_with_key(&m, "8196", false, "");
+            for forbidden in [
+                "--turbo",
+                "--turbo-max",
+                "--fast-kernels",
+                "--kv-prealloc",
+                "--kv-offload",
+                "--kv-resident",
+            ] {
+                assert!(!args.iter().any(|a| a == forbidden), "{name} must drop {forbidden}: {args:?}");
+            }
+            assert!(
+                !args.iter().any(|a| a.starts_with("kv-offload=")
+                    || a.starts_with("kv-resident=")
+                    || a.starts_with("STRATA_INK_KV_PREALLOC")),
+                "{name} must drop inkling --set entries: {args:?}"
+            );
+            assert!(args.windows(2).any(|w| w[0] == "--temp" && w[1] == "0.6"), "{args:?}");
+        }
+
+        // Default Inkling/generic model keeps Inkling flags and kv-resident
+        let inkling = LlamaModel {
+            name: "GenericStrata".into(),
+            path: "/models/generic.strata".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                turbo: "turbo".into(),
+                fast_kernels: true,
+                kv_prealloc: true,
+                kv_offload: "auto".into(),
+                kv_resident: "32k".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let iargs = build_strata_direct_args_with_key(&inkling, "8197", false, "");
+        assert!(iargs.iter().any(|a| a == "--turbo"), "{iargs:?}");
+        assert!(iargs.iter().any(|a| a == "--fast-kernels"), "{iargs:?}");
+        assert!(iargs.iter().any(|a| a == "STRATA_INK_KV_PREALLOC=1"), "{iargs:?}");
+        assert!(iargs.iter().any(|a| a == "kv-offload=auto"), "{iargs:?}");
+        assert!(iargs.iter().any(|a| a == "kv-resident=32k"), "{iargs:?}");
     }
 }
 

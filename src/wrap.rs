@@ -395,6 +395,12 @@ fn run_wrapped(cmd: &[String]) -> i32 {
     let mut command = {
         let low0 = cmd[0].to_ascii_lowercase();
         if low0.ends_with(".cmd") || low0.ends_with(".bat") {
+            if crate::proc::has_win_cmd_meta(&cmd[0])
+                || cmd[1..].iter().any(|a| crate::proc::has_win_cmd_meta(a))
+            {
+                say("❌ 引擎路径或启动参数包含 cmd 特殊字符，已拒绝通过 .cmd/.bat 启动");
+                return 2;
+            }
             crate::proc::win_cmd_batch(&cmd[0], &cmd[1..])
         } else {
             let mut c = Command::new(&cmd[0]);
@@ -750,7 +756,8 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                 if let (Some(a), Some(b)) = (c.get(8), c.get(9)) {
                     let a: i64 = a.as_str().parse().unwrap_or(0);
                     let b: i64 = b.as_str().parse().unwrap_or(0);
-                    if b != 0 {
+                    if b > 0 {
+                        let a = a.clamp(0, b);
                         say(&format!(
                             "🎲 MTP 草稿接受率 {:.0}%（{}/{}）",
                             100.0 * a as f64 / b as f64,

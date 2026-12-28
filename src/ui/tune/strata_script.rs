@@ -746,7 +746,7 @@ impl App {
             sp.draft = sp.draft.trim().to_string();
             sp.draft_vocab = sp.draft_vocab.trim().to_string();
             let mtp_v = sp.mtp.trim().to_ascii_lowercase();
-            sp.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+            sp.mtp = if matches!(mtp_v.as_str(), "on" | "off" | "auto") {
                 mtp_v
             } else {
                 String::new()
@@ -760,7 +760,11 @@ impl App {
             sp.ram_keep_gib = sp.ram_keep_gib.trim().to_string();
             sp.turbo = sp.turbo.trim().to_string();
             sp.thinking = sp.thinking.trim().to_string();
-            sp.effort = model_store::normalize_strata_effort_str(&sp.effort);
+            sp.effort = match s.strata_series.as_ref() {
+                Some(si) => model_store::normalize_effort_for_strata_shape(&sp.effort, &si.shape)
+                    .unwrap_or_default(),
+                None => script::normalize_strata_effort_union(&sp.effort),
+            };
             sp
         };
         let p_snapshot = trim_strata(p.clone());
@@ -768,7 +772,7 @@ impl App {
             if let Some(orig) = self.strata_params_origin.clone() {
                 if let Some(cfg) = self.strata_cfg_path.clone() {
                     match script::save_strata_params_to_config(&cfg, &orig) {
-                        Ok(_) => {
+                        Ok(ignored) => {
                             self.strata_params = Some(orig.clone());
                             self.strata_params_saved = Some(orig);
                             self.clear_tune_autosave_retry();
@@ -788,7 +792,12 @@ impl App {
                             invalidate_strata_cfg_companions_cache(&cfg);
                             invalidate_matched_strata_cfg_cache();
                             invalidate_script_health_cache(&s.path);
-                            strata_pending_msg = Some((i18n::t("已还原启动参数").to_string(), false));
+                            let note = if ignored.is_empty() {
+                                String::new()
+                            } else {
+                                crate::tf!("；该脚本形态不支持：{}", ignored.join("、"))
+                            };
+                            strata_pending_msg = Some((crate::tf!("已还原启动参数{}", note), false));
                         }
                         Err(e) => {
                             strata_pending_msg = Some((crate::tf!("还原失败：{}", e), true));
@@ -876,7 +885,7 @@ impl App {
             if self.strata_params_saved.as_ref() != Some(&to_save) {
                 if let Some(cfg) = self.strata_cfg_path.clone() {
                     match script::save_strata_params_to_config(&cfg, &to_save) {
-                        Ok(_) => {
+                        Ok(ignored) => {
                             if kvr_ok && idle_ok && rk_ok {
                                 self.strata_params = Some(p_snapshot.clone());
                             }
@@ -898,6 +907,15 @@ impl App {
                             invalidate_strata_cfg_companions_cache(&cfg);
                             invalidate_matched_strata_cfg_cache();
                             invalidate_script_health_cache(&s.path);
+                            if !ignored.is_empty() && strata_pending_msg.is_none() {
+                                strata_pending_msg = Some((
+                                    crate::tf!(
+                                        "已保存，但该脚本形态不支持：{}",
+                                        ignored.join("、")
+                                    ),
+                                    false,
+                                ));
+                            }
                         }
                         Err(e) => {
                             // 保留 dirty 快照差异，并延迟重试，避免失败时每帧刷盘。
