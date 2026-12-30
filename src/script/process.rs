@@ -516,6 +516,7 @@ pub fn try_kill_launch_pid(key: &str) -> (bool, Option<String>) {
 
 /// 停止由本启动器记录的某个条目（脚本或模型库直启）对应的进程树，并清理其 PID 记录。
 /// 返回是否真的执行了 kill（PID 复用 / 进程已退出时不杀，只清记录）。
+#[cfg(target_os = "windows")]
 pub fn kill_launch_pid(key: &str) -> bool {
     try_kill_launch_pid(key).0
 }
