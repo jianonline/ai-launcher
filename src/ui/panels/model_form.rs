@@ -1130,6 +1130,9 @@ impl App {
                                 self.set_msg(i18n::t("已填入 --shard（点「保存修改」生效）"), false);
                             }
                         }
+                        if let Some(p) = &comps.engram {
+                            theme::chip(ui, "Engram ✓", ok_col).on_hover_text(p);
+                        }
                         if let Some(p) = &comps.tokenizer {
                             theme::chip(ui, "Tokenizer ✓", ok_col).on_hover_text(p);
                         }

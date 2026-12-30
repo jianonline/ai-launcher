@@ -214,7 +214,8 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
             }
         }
         "ling32" | "nemochonk" | "muse-glimmer" | "muse_glimmer" | "glimmer" => "--ctx",
-        "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4" => {
+        "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4_flash" | "hy4.1-flash"
+        | "hy4.1_flash" | "hy4.1" | "hy4" => {
             let model_arg = flag_value(args, "--model")
                 .or_else(|| flag_value(args, "--native"))
                 .unwrap_or_default()
@@ -226,7 +227,21 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
             }
         }
         "deepseek41" | "dsv41" => "--max-context",
-        _ => "--max-context",
+        _ => {
+            if strata_cfg_is_hy4_engine(cfg) {
+                let model_arg = flag_value(args, "--model")
+                    .or_else(|| flag_value(args, "--native"))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if model_arg.ends_with(".gguf") {
+                    "--max-context"
+                } else {
+                    "--context"
+                }
+            } else {
+                "--max-context"
+            }
+        }
     }
 }
 
@@ -339,7 +354,18 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
     p.fast_kernels = flag_present(&eff, "--fast-kernels");
     p.kv_prealloc = flag_present(&eff, "--kv-prealloc");
     p.kv_offload = flag_value(&eff, "--kv-offload").unwrap_or_default();
-    p.kv_resident = flag_value(&eff, "--kv-resident").unwrap_or_default();
+    p.kv_resident = flag_value(&eff, "--kv-resident")
+        .or_else(|| {
+            v.get("kv_resident").and_then(|val| match val {
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                serde_json::Value::String(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
     p.gpu = flag_value(&eff, "--gpu")
         .or_else(|| v.get("gpu").and_then(gpu_value_to_string))
         .unwrap_or_default();
@@ -413,6 +439,14 @@ fn strata_cfg_is_q4_lite_standalone(obj: &serde_json::Map<String, serde_json::Va
 }
 
 fn strata_cfg_is_qwen4_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if strata_cfg_is_hy4_engine(obj)
+        || strata_cfg_is_glimmer_engine(obj)
+        || strata_cfg_is_dsv41_engine(obj)
+        || strata_cfg_is_nemochonk_engine(obj)
+        || strata_cfg_is_non_inkling_shape(obj)
+    {
+        return false;
+    }
     let arch = obj.get("arch").and_then(|a| a.as_str()).unwrap_or("").trim();
     let exe = obj
         .get("exe")
@@ -543,6 +577,53 @@ fn strata_cfg_is_dsv41_engine(obj: &serde_json::Map<String, serde_json::Value>) 
     .any(|k| obj.contains_key(*k))
 }
 
+fn strata_cfg_is_hy4_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let arch = obj
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let exe_raw = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let exe_name = exe_raw.rsplit('/').next().unwrap_or("");
+    let family = obj
+        .get("family")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mname = obj
+        .get("model_name")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        arch.as_str(),
+        "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4_flash" | "hy4.1-flash" | "hy4.1_flash" | "hy4.1" | "hy4"
+    ) || matches!(
+        family.as_str(),
+        "hy4-flash" | "hy4_flash" | "hy4flash" | "hy4.1-flash" | "hy4.1_flash" | "hy4.1" | "hy4"
+    ) || exe_name.contains("hy4")
+        || mname.contains("hy4.1-flash")
+        || mname.contains("hy4.1_flash")
+        || mname.contains("hy4-flash")
+        || mname.contains("hy4_flash")
+        || mname.contains("hy4flash")
+    {
+        return true;
+    }
+    ["hy4_engram", "hy4_dfly", "hy4_vision", "hy4_gguf_build"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+}
+
 fn strata_cfg_is_inkling_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     let arch = obj
         .get("arch")
@@ -563,18 +644,21 @@ fn strata_cfg_is_non_inkling_shape(obj: &serde_json::Map<String, serde_json::Val
         .and_then(|a| a.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let exe = obj
+    let exe_raw = obj
         .get("exe")
         .and_then(|s| s.as_str())
         .unwrap_or("")
+        .replace('\\', "/")
         .to_ascii_lowercase();
+    let exe_name = exe_raw.rsplit('/').next().unwrap_or("");
     matches!(
         arch.as_str(),
         "muse-glimmer" | "muse_glimmer" | "glimmer" | "deepseek41" | "dsv41" | "hy4flash"
+            | "hy4-flash" | "hy4_flash" | "hy4.1-flash" | "hy4.1_flash" | "hy4.1"
             | "hy_v4_flash" | "hy4" | "nemochonk" | "ling32"
     ) || ["glimmer", "dsv41", "deepseek41", "hy4", "nemochonk", "ling32"]
         .iter()
-        .any(|k| exe.contains(k))
+        .any(|k| exe_name.contains(k))
 }
 
 fn strata_cfg_effort_shape(obj: &serde_json::Map<String, serde_json::Value>) -> &'static str {
@@ -582,6 +666,8 @@ fn strata_cfg_effort_shape(obj: &serde_json::Map<String, serde_json::Value>) -> 
         "glimmer"
     } else if strata_cfg_is_dsv41_engine(obj) {
         "dsv41"
+    } else if strata_cfg_is_hy4_engine(obj) {
+        "hy4"
     } else if strata_cfg_is_nemochonk_engine(obj) {
         "nemochonk"
     } else {
@@ -593,11 +679,19 @@ fn incompatible_user_flags_for(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> &'static [&'static str] {
     // `--vram-reserve` 是旧 strata-q4-lite 专属 flag，主引擎不认识；
-    // Strata 0.2.38–0.2.44 在 shape 引擎（glimmer/dsv41/hy4/nemochonk/ling32）上同样拒绝 `--prompt-cache-spread`。
-    if strata_cfg_is_q4_lite_standalone(obj)
-        || strata_cfg_is_nemochonk_engine(obj)
-        || strata_cfg_is_non_inkling_shape(obj)
-    {
+    // Strata 0.2.38–0.2.46 在 shape 引擎（glimmer/dsv41/hy4/nemochonk/ling32）上拒绝 `--prompt-cache-spread`；
+    // Strata 0.2.45+ 中 nemochonk 与 hy4-flash 已支持 `--kv-resident`，不再剥离。
+    if strata_cfg_is_nemochonk_engine(obj) || strata_cfg_is_hy4_engine(obj) {
+        &[
+            "--kv-offload",
+            "--turbo",
+            "--turbo-max",
+            "--fast-kernels",
+            "--kv-prealloc",
+            "--prompt-cache-spread",
+            "--vram-reserve",
+        ]
+    } else if strata_cfg_is_q4_lite_standalone(obj) || strata_cfg_is_non_inkling_shape(obj) {
         &[
             "--kv-offload",
             "--kv-resident",
@@ -1006,12 +1100,14 @@ pub fn save_strata_params_to_config(
     let is_q4_standalone = strata_cfg_is_q4_lite_standalone(obj);
     let is_qwen4 = strata_cfg_is_qwen4_engine(obj);
     let is_nemochonk = strata_cfg_is_nemochonk_engine(obj);
+    let is_hy4 = strata_cfg_is_hy4_engine(obj);
     let is_other_shape = strata_cfg_is_non_inkling_shape(obj);
     let allow_inkling_flags = strata_cfg_is_inkling_engine(obj)
-        || (!is_q4_standalone && !is_qwen4 && !is_nemochonk && !is_other_shape);
-    let allow_kv_resident = !is_q4_standalone && !is_nemochonk && !is_other_shape;
-    // Strata 0.2.38–0.2.44 在 shape 引擎（glimmer/dsv41/hy4/nemochonk/ling32）上会拒绝 --prompt-cache-spread
-    if is_other_shape || is_nemochonk {
+        || (!is_q4_standalone && !is_qwen4 && !is_nemochonk && !is_hy4 && !is_other_shape);
+    // Strata 0.2.45+：Qwen4 主引擎、NemoChonk（全 4 后端）与 Hy4.1-Flash 均支持 `--kv-resident`（含 `0` = 显式禁用自动常驻）
+    let allow_kv_resident = !is_q4_standalone && (is_nemochonk || is_hy4 || !is_other_shape);
+    // Strata 0.2.38–0.2.46 在 shape 引擎（glimmer/dsv41/hy4/nemochonk/ling32）上会拒绝 --prompt-cache-spread
+    if is_other_shape || is_nemochonk || is_hy4 {
         set_group(&mut groups, "--prompt-cache-spread", None);
         clear_base(&mut base_groups, &mut base_changed, "--prompt-cache-spread");
     }
@@ -1064,10 +1160,17 @@ pub fn save_strata_params_to_config(
     if allow_kv_resident {
         if !kvr.is_empty() {
             if let Some(tokens) = ctx_label_tokens(kvr) {
-                set_group(&mut groups, "--kv-resident", Some(tokens));
+                set_group(&mut groups, "--kv-resident", Some(tokens.clone()));
+                if obj.contains_key("kv_resident") {
+                    if let Ok(n) = tokens.parse::<u64>() {
+                        obj.insert("kv_resident".to_string(), serde_json::Value::from(n));
+                    }
+                }
             } else {
                 ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
             }
+        } else {
+            obj.remove("kv_resident");
         }
     } else if !kvr.is_empty() {
         ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
@@ -1364,11 +1467,13 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
             v.get("nemochonk_vision")
                 .or_else(|| v.get("glimmer_mmproj"))
                 .or_else(|| v.get("dsv41_mmproj"))
+                .or_else(|| v.get("hy4_vision"))
                 .and_then(|s| s.as_str())
                 .map(str::to_string)
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| flag_value(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)))
+        .or_else(|| flag_value(&eff, "--vision-shard").filter(|s| !is_vision_mode_keyword(s)))
         .or_else(|| flag_value(&eff, "--mmproj"))
         .unwrap_or_default();
     let gpu = vis
@@ -1380,6 +1485,7 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
                 .or_else(|| v.get("glimmer_vision_device"))
                 .or_else(|| v.get("dsv41_vision_device"))
                 .or_else(|| v.get("vision_device"))
+                .or_else(|| v.get("vision_mode"))
                 .and_then(|s| s.as_str())
                 .map(str::to_string)
                 .or_else(|| flag_value(&eff, "--vision-mode"))
@@ -1405,7 +1511,13 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
         .unwrap_or_default();
     let vis_flag_explicit_off = flag_value(&eff, "--vision")
         .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"));
+        .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"))
+        || flag_value(&eff, "--vision-mode")
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"))
+        || v.get("vision_mode")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"));
     let enabled = v
         .get("ui_vision_enabled")
         .and_then(|b| b.as_bool())
@@ -1446,10 +1558,16 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
         && !is_nemochonk_vision
         && !is_glimmer_vision
         && strata_cfg_is_dsv41_engine(obj);
+    let is_hy4_vision = !has_vision_obj
+        && !is_nemochonk_vision
+        && !is_glimmer_vision
+        && !is_dsv41_vision
+        && strata_cfg_is_hy4_engine(obj);
     let is_qwen4_vision = !has_vision_obj
         && !is_nemochonk_vision
         && !is_glimmer_vision
         && !is_dsv41_vision
+        && !is_hy4_vision
         && (strata_cfg_is_qwen4_engine(obj)
             || obj.contains_key("ui_vision_device")
             || flag_value(&eff, "--vision")
@@ -1549,6 +1667,69 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
                 "ui_vision_device".to_string(),
                 serde_json::Value::String(ui_dev.to_string()),
             );
+        }
+        let flat_args: Vec<serde_json::Value> = args_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        obj.insert("args".to_string(), serde_json::Value::Array(flat_args.clone()));
+        if obj.contains_key("args_written") {
+            obj.insert("args_written".to_string(), serde_json::Value::Array(flat_args));
+        }
+        let flat_user: Vec<serde_json::Value> = user_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        if !flat_user.is_empty() || obj.contains_key("user_args") {
+            obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
+        }
+    } else if is_hy4_vision {
+        // Strata 0.2.45+ Hy4.1-Flash：使用 --vision-shard / --vision-mode + 顶层 vision_mode（可选同步 hy4_vision），
+        // 绝不写入旧版 vision 对象。
+        let mut args_groups = arg_groups(&args);
+        let mut user_groups = arg_groups(&user);
+        set_group(&mut user_groups, "--vision-shard", None);
+        set_group(&mut user_groups, "--vision-mode", None);
+        set_group(&mut user_groups, "--vision", None);
+        set_group(&mut args_groups, "--vision", None);
+        if cfg.enabled && !mm.is_empty() {
+            let dev = if cfg.gpu { "gpu" } else { "cpu" };
+            obj.insert(
+                "vision_mode".to_string(),
+                serde_json::Value::String(dev.to_string()),
+            );
+            obj.insert(
+                "hy4_vision".to_string(),
+                serde_json::Value::String(mm.clone()),
+            );
+            set_group(&mut args_groups, "--vision-shard", Some(mm.clone()));
+            set_group(&mut args_groups, "--vision-mode", Some(dev.to_string()));
+            if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                own_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
+            }
+        } else {
+            let prev_vis = obj
+                .remove("hy4_vision")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .or_else(|| flag_value(&args, "--vision-shard"));
+            obj.remove("vision_mode");
+            set_group(&mut args_groups, "--vision-shard", None);
+            set_group(&mut args_groups, "--vision-mode", None);
+            if let Some(prev) = prev_vis {
+                let rm = obj
+                    .get("own_gguf_files")
+                    .and_then(|x| x.as_object())
+                    .and_then(|m| m.get("mmproj"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|cur| cur == prev);
+                if rm {
+                    if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                        own_obj.remove("mmproj");
+                    }
+                }
+            }
         }
         let flat_args: Vec<serde_json::Value> = args_groups
             .iter()
@@ -1855,7 +2036,13 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
         ple_io: flag_value(&eff, "--ple-io").unwrap_or_default(),
         pcie_frac: flag_value(&eff, "--pcie-frac").unwrap_or_default(),
         batch: flag_value(&eff, "--batch").unwrap_or_default(),
-        kv_grow: flag_present(&eff, "--kv-grow"),
+        kv_grow: if flag_present(&eff, "--kv-grow") {
+            true
+        } else if flag_present(&eff, "--no-kv-grow") {
+            false
+        } else {
+            v.get("kv_grow").and_then(|b| b.as_bool()).unwrap_or(false)
+        },
         qwen4_mtp,
         qwen4_mtp_mode: v
             .get("qwen4_mtp_mode")
@@ -2017,6 +2204,7 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
     push(
         "Engram",
         v.get("dsv41_engram")
+            .or_else(|| v.get("hy4_engram"))
             .and_then(|s| s.as_str())
             .map(str::to_string)
             .and_then(non_toggle)
@@ -2030,7 +2218,14 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
             .and_then(non_toggle)
             .or_else(|| flag_value(&eff, "--dspark-gguf").and_then(non_toggle)),
     );
-    push("DFly2.1", flag_value(&eff, "--dfly-model").and_then(non_toggle));
+    push(
+        "DFly2.1",
+        v.get("hy4_dfly")
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+            .and_then(non_toggle)
+            .or_else(|| flag_value(&eff, "--dfly-model").and_then(non_toggle)),
+    );
     let vis_path = v
         .get("vision")
         .and_then(|o| o.get("mmproj"))
@@ -2041,11 +2236,13 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
             v.get("nemochonk_vision")
                 .or_else(|| v.get("glimmer_mmproj"))
                 .or_else(|| v.get("dsv41_mmproj"))
+                .or_else(|| v.get("hy4_vision"))
                 .and_then(|s| s.as_str())
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty())
         })
         .or_else(|| flag_value(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)))
+        .or_else(|| flag_value(&eff, "--vision-shard").filter(|s| !is_vision_mode_keyword(s)))
         .or_else(|| flag_value(&eff, "--mmproj"));
     push("视觉", vis_path);
     push(
@@ -2469,13 +2666,21 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
     }
 
     if extra.kv_grow {
+        set_group(&mut groups, "--no-kv-grow", None);
+        clear_base(&mut base_groups, &mut base_changed, "--no-kv-grow");
         set_group(&mut groups, "--kv-grow", None);
         if !flag_present(&args_list, "--kv-grow") {
             groups.push(vec!["--kv-grow".to_string()]);
         }
+        if obj.contains_key("kv_grow") {
+            obj.insert("kv_grow".to_string(), serde_json::Value::Bool(true));
+        }
     } else {
         set_group(&mut groups, "--kv-grow", None);
         clear_base(&mut base_groups, &mut base_changed, "--kv-grow");
+        if obj.contains_key("kv_grow") {
+            obj.insert("kv_grow".to_string(), serde_json::Value::Bool(false));
+        }
     }
 
     if base_changed {
@@ -2712,13 +2917,14 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
         (&["--config"], false),
         (&["--model-path", "--model", "-m"], true),
         (&["--mmproj"], true),
-        (&["--vision"], true),
+        (&["--vision", "--vision-shard"], true),
         (&["--model-draft", "-md", "--draft-model"], true),
         (&["--shard"], true),
         (&["--ple-gguf"], true),
         (&["--engram"], true),
         (&["--dspark-gguf"], true),
         (&["--dfly-model"], true),
+        (&["--session-cache-dir"], true),
         (&["--ngram"], true),
         (&["--dflash"], true),
         (&["--mtp", "--mtp-gguf", "--mtp-dir"], true),
@@ -3485,10 +3691,16 @@ pub(in crate::script) fn strata_config_args_are_compatible(cfg_path: &Path) -> b
     if bad_flags.is_empty() {
         return true;
     }
-    let user = json_arg_list(obj.get("user_args"));
-    !arg_groups(&user)
-        .iter()
-        .any(|g| group_flag(g).is_some_and(|f| bad_flags.contains(&f)))
+    for key in ["user_args", "args", "args_written"] {
+        let list = json_arg_list(obj.get(key));
+        if arg_groups(&list)
+            .iter()
+            .any(|g| group_flag(g).is_some_and(|f| bad_flags.contains(&f)))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// 从 `strata-*.json` 的 `user_args` 中自动剥离目标引擎不认识的命令行参数（如向 `strata-q4-lite` 误写入的
@@ -3510,19 +3722,28 @@ pub(in crate::script) fn repair_incompatible_strata_config_args(cfg_path: &Path)
     if bad_flags.is_empty() {
         return migrated;
     }
-    let user = json_arg_list(obj.get("user_args"));
-    let mut groups = arg_groups(&user);
-    let before = groups.len();
-    groups.retain(|g| group_flag(g).is_none_or(|f| !bad_flags.contains(&f)));
-    if groups.len() == before {
+    let mut changed = false;
+    for key in ["user_args", "args", "args_written"] {
+        if !obj.contains_key(key) {
+            continue;
+        }
+        let raw_list = json_arg_list(obj.get(key));
+        let mut groups = arg_groups(&raw_list);
+        let before = groups.len();
+        groups.retain(|g| group_flag(g).is_none_or(|f| !bad_flags.contains(&f)));
+        if groups.len() != before {
+            let flat: Vec<serde_json::Value> = groups
+                .iter()
+                .flatten()
+                .map(|s| serde_json::Value::String(s.clone()))
+                .collect();
+            obj.insert(key.to_string(), serde_json::Value::Array(flat));
+            changed = true;
+        }
+    }
+    if !changed {
         return migrated;
     }
-    let flat: Vec<serde_json::Value> = groups
-        .iter()
-        .flatten()
-        .map(|s| serde_json::Value::String(s.clone()))
-        .collect();
-    obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
     let Ok(out) = serde_json::to_string_pretty(&v) else {
         return migrated;
     };

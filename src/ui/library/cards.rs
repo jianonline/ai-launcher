@@ -453,6 +453,7 @@ impl App {
                                         ("DFlash2 ✓", comps.dflash.as_deref()),
                                         ("Expert ✓", comps.expert_profile.as_deref()),
                                         ("N-gram ✓", comps.ngram.as_deref()),
+                                        ("Engram ✓", comps.engram.as_deref()),
                                         ("Tokenizer ✓", comps.tokenizer.as_deref()),
                                     ] {
                                         if let Some(p) = opt {

@@ -157,7 +157,7 @@ impl App {
                         } else if !par_ok {
                             self.set_msg(i18n::t("并行槽需为 1~64 整数"), true);
                         } else if !kvr_ok {
-                            self.set_msg(i18n::t("流式 KV 常驻需为正整数或如 32k，留空为关闭"), true);
+                            self.set_msg(i18n::t("流式 KV 常驻需为非负整数（0=关闭自动常驻）或如 32k，留空为默认"), true);
                         } else if !idle_ok {
                             self.set_msg(i18n::t("空闲自动卸载需为非负整数（分钟），留空为常驻"), true);
                         } else if !rk_ok {
@@ -319,7 +319,12 @@ impl App {
                             f64::from(total_vram),
                             true,
                             !is_qwen4 && !is_other_shape,
-                            !is_other_shape,
+                            si.as_ref().is_none_or(|s| {
+                                !matches!(
+                                    s.component.to_ascii_lowercase().as_str(),
+                                    "strata-glimmer" | "strata-dsv41" | "strata-ling32"
+                                )
+                            }),
                         );
                         self.m_edit = rec;
                         dirty = true;
@@ -831,7 +836,7 @@ impl App {
                                 {
                                     ui.colored_label(
                                         theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
-                                        i18n::t("需为正整数或如 32k"),
+                                        i18n::t("需为非负整数（0=关）或如 32k"),
                                     );
                                 }
                                 ui.add(
@@ -1296,7 +1301,7 @@ impl App {
                 if !kvr_ok {
                     candidate.kv_resident = live_params.kv_resident.clone();
                     if dirty {
-                        err_msg.get_or_insert(i18n::t("流式 KV 常驻需为正整数或如 32k，留空为关闭"));
+                        err_msg.get_or_insert(i18n::t("流式 KV 常驻需为非负整数（0=关闭自动常驻）或如 32k，留空为默认"));
                     }
                 }
                 if !idle_ok {

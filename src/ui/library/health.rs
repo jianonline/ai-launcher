@@ -684,7 +684,41 @@ pub fn auto_fix_model_issue(
                 if let Some(cfg_path) =
                     script::find_installed_strata_config_for_model(&m.path, strata_bin)
                 {
-                    let sp = script::model_params_to_strata_params(&m.params);
+                    let mut sp = script::load_strata_params_from_config(&cfg_path)
+                        .unwrap_or_else(|| script::model_params_to_strata_params(&m.params));
+                    let ctx_trim = m.params.ctx.trim();
+                    if !ctx_trim.is_empty()
+                        && ctx_trim != "0"
+                        && !ctx_trim.eq_ignore_ascii_case("auto")
+                    {
+                        sp.context = ctx_trim.to_string();
+                    }
+                    if !m.params.kv.trim().is_empty() {
+                        sp.kv = m.params.kv.trim().to_string();
+                    }
+                    if !m.params.kv_resident.trim().is_empty() {
+                        sp.kv_resident = m.params.kv_resident.trim().to_string();
+                    }
+                    if !m.params.drafting.trim().is_empty() {
+                        sp.drafting = m.params.drafting.trim().to_string();
+                    }
+                    if !m.params.parallel.trim().is_empty() {
+                        sp.parallel = m.params.parallel.trim().to_string();
+                    }
+                    if !m.params.reasoning.trim().is_empty() {
+                        sp.thinking = m.params.reasoning.trim().to_string();
+                    }
+                    let shape = script::identify_strata_model(m)
+                        .map(|si| si.shape)
+                        .unwrap_or_default();
+                    if let Some(eff) = model_store::normalize_effort_for_strata_shape(
+                        &m.params.reasoning_effort,
+                        &shape,
+                    ) {
+                        if !eff.is_empty() {
+                            sp.effort = eff;
+                        }
+                    }
                     if script::save_strata_params_to_config(&cfg_path, &sp).is_ok() {
                         invalidate_strata_cfg_companions_cache(&cfg_path);
                         invalidate_matched_strata_cfg_cache();
@@ -817,6 +851,33 @@ mod health_tests {
         let iss = detect_strata_config_drift(&m, &tmp).expect("q4_0 与 int8 应检出配置漂移");
         assert_eq!(iss.kind, ModelHealthKind::StrataConfigDrift);
         assert!(iss.summary.contains("kv"));
+
+        // StrataConfigDrift 自动修复不得清空模型库留空的已调优 JSON 字段
+        let drift_cfg = std::env::temp_dir().join(format!(
+            "ai-launcher-health-drift-preserve-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &drift_cfg,
+            r#"{
+  "model_name": "preserve-test",
+  "lazy_load": true,
+  "idle_unload_s": 600,
+  "gpu": 0,
+  "args": ["--model", "m.strata", "--kv", "int8", "--max-context", "65536", "--kv-resident", "16384"],
+  "user_args": []
+}"#,
+        )
+        .unwrap();
+        let mut sp = script::load_strata_params_from_config(&drift_cfg).unwrap();
+        sp.context = "128k".into();
+        script::save_strata_params_to_config(&drift_cfg, &sp).unwrap();
+        let after = script::load_strata_params_from_config(&drift_cfg).unwrap();
+        assert!(after.lazy_load);
+        assert_eq!(after.idle_unload, "10");
+        assert_eq!(after.kv_resident, "16384");
+        assert_eq!(after.gpu, "0");
+        let _ = std::fs::remove_file(&drift_cfg);
 
         let _ = std::fs::remove_file(&tmp);
     }

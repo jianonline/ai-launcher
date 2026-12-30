@@ -267,6 +267,13 @@ pub(crate) fn normalize_effort_for_strata_shape(raw: &str, shape: &str) -> Optio
             "max" | "xhigh" => "max",
             _ => return None,
         },
+        "hy4" => match low.as_str() {
+            "none" | "off" | "no_think" | "no-think" | "nothink" => "none",
+            "minimal" | "low" => "low",
+            "medium" | "high" => "high",
+            "max" | "xhigh" => "max",
+            _ => return None,
+        },
         "nemochonk" => match low.as_str() {
             "none" | "off" => "",
             "minimal" | "low" => "low",
@@ -304,6 +311,13 @@ pub(crate) fn strata_effort_choices(shape: &str) -> &'static [(&'static str, &'s
             ("high", "high"),
             ("max", "max"),
         ],
+        "hy4" => &[
+            ("", "引擎默认"),
+            ("none", "none"),
+            ("low", "low"),
+            ("high", "high"),
+            ("max", "max"),
+        ],
         "nemochonk" => &[
             ("", "引擎默认"),
             ("low", "low"),
@@ -325,6 +339,7 @@ pub(crate) fn strata_effort_tooltip(shape: &str) -> &'static str {
     match shape.trim().to_ascii_lowercase().as_str() {
         "glimmer" => "推理强度档位（Muse-Glimmer 支持 off / low / medium / high / xhigh）",
         "dsv41" => "推理强度档位（DeepSeek-V4.1-Flash 支持 none / low / medium / high / max）",
+        "hy4" => "推理强度档位（Hy4.1-Flash 支持 none / low / high / max）",
         "nemochonk" => "推理强度档位（NemoChonk 支持 low / high / max；关闭思考请使用思考开关）",
         _ => "推理强度档位（主引擎 / Qwen4 支持 off / low / high / xhigh）",
     }
@@ -424,8 +439,8 @@ impl LlamaModel {
         {
             let e = curr.reasoning_effort.trim().to_ascii_lowercase();
             if active_is_strata {
-                // llama.cpp --reasoning-effort 不接受 "off"/"none"，Strata 切 off/none 时清空 effort 防止启动报错
-                if e == "off" || e == "none" {
+                // llama.cpp --reasoning-effort 不接受 "off"/"none"/"no_think"，Strata 切关闭时清空 effort 防止启动报错
+                if matches!(e.as_str(), "off" | "none" | "no_think" | "no-think" | "nothink") {
                     other.reasoning_effort.clear();
                 } else if matches!(
                     e.as_str(),

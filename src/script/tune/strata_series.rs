@@ -77,14 +77,28 @@ pub fn identify_strata_series_from_fields(
             "GSQ-RCO-IQ3_XXS",
             "GSQ-RCO-IQ3_S",
             "GSQ-RCO-IQ2_S",
+            "UD-IQ1_S",
+            "UD-IQ1_M",
+            "UD-IQ2_XXS",
+            "UD-IQ2_XS",
+            "UD-IQ2_S",
+            "UD-IQ2_M",
+            "UD-Q2_K_XL",
             "UD-IQ3_XXS",
+            "UD-IQ3_S",
             "UD-Q3_K_XL",
             "UD-Q4_K_XL",
             "UD-Q4_K_M",
+            "UD-Q4_K_S",
             "UD-IQ4_XS",
+            "UD-IQ4_NL",
             "UD-Q5_K_XL",
+            "UD-Q5_K_M",
+            "UD-Q5_K_S",
             "UD-Q6_K_XL",
+            "UD-Q6_K",
             "UD-Q8_K_XL",
+            "Q8_0",
             "Compact",
             "Balanced",
             "Ultra",
@@ -179,8 +193,9 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
-    let is_hy4 = exe_low.contains("hy4")
-        || matches!(arch_low.as_str(), "hy4flash" | "hy_v4_flash" | "hy4")
+    let exe_name = exe_low.rsplit('/').next().unwrap_or("");
+    let is_hy4 = exe_name.contains("hy4")
+        || matches!(arch_low.as_str(), "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4_flash" | "hy4.1-flash" | "hy4.1_flash" | "hy4.1" | "hy4")
         || low.contains("hy4.1-flash")
         || low.contains("hy4.1_flash")
         || low.contains("hy4-flash")
@@ -188,11 +203,30 @@ pub fn identify_strata_series_from_fields(
         || low.contains("hy4flash")
         || low.contains("hy_v4_flash");
     if is_hy4 {
-        let cli_build = ["IQ2_CH", "IQ2_AH", "Q4_K_M", "SQ-64", "SQ-96", "SQ-128"]
+        let cli_build = [
+            "GSQ-RCO-IQ2_XXS",
+            "GSQ-RCO-IQ2_S",
+            "GSQ-RCO-Q2_K_XL",
+            "GSQ-RCO-Q3_K_XXS",
+            "GSQ-RCO-Q3_K_S",
+            "GSQ-RCO-Q3_K",
+            "GSQ-RCO-2.25",
+            "GSQ-RCO-2.75",
+            "GSQ-RCO-3.0",
+            "GSQ-RCO-3.5",
+            "IQ2_CH",
+            "IQ2_AH",
+            "Q4_K_M",
+            "SQ-64",
+            "SQ-96",
+            "SQ-128",
+        ]
             .into_iter()
             .find(|b| contains_ci(&combined, b));
         let is_v41 = low.contains("hy4.1")
-            || matches!(cli_build, Some("IQ2_CH" | "IQ2_AH" | "Q4_K_M"));
+            || cli_build.is_some_and(|b| {
+                b.starts_with("GSQ-RCO-") || matches!(b, "IQ2_CH" | "IQ2_AH" | "Q4_K_M")
+            });
         return Some(StrataSeriesInfo {
             series: if is_v41 {
                 "Hy4.1-Flash".to_string()

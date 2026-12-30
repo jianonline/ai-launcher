@@ -574,7 +574,7 @@ impl App {
                 let merge_note = if has_standalone_q4 {
                     i18n::t("检测到旧版 strata-q4-lite 独立二进制（遗留安装文件）；Strata 0.2.34+ 已移除该二进制与 STRATA_QWEN4_ON_MAIN，Qwen4 改用新版 strata（仍通过 component:strata-q4-lite 形状包分发），相关配置会自动迁移。")
                 } else {
-                    i18n::t("Strata 0.2.34–0.2.37 已移除旧独立 strata-q4-lite 二进制与 STRATA_QWEN4_ON_MAIN，但 Qwen4 仍通过 component:strata-q4-lite 形状包分发新版 strata.exe（如 0.1.89）；配置中会保留 component:strata-q4-lite，避免误降级到旧版 components/engine。NemoChonk-Nano-95B-A7B 使用专用分引擎 strata-nemochonk。")
+                    i18n::t("Strata 0.2.34+ 已移除旧独立 strata-q4-lite 二进制与 STRATA_QWEN4_ON_MAIN（0.2.45+ 文档已正式标注 retired），但 Qwen4 仍通过 component:strata-q4-lite 形状包分发新版 strata.exe；配置中会保留 component:strata-q4-lite，避免误降级到旧版 components/engine。NemoChonk-Nano-95B-A7B 使用专用分引擎 strata-nemochonk。")
                 };
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
@@ -683,7 +683,13 @@ impl App {
                         .size(FONT_BODY),
                 );
                 ui.label(egui::RichText::new("→").weak().size(FONT_BODY));
-                if latest.engine_outdated() {
+                if latest.engine_offered.trim().is_empty() {
+                    ui.label(
+                        egui::RichText::new(i18n::t("（暂不可用）"))
+                            .color(ui.visuals().weak_text_color())
+                            .size(FONT_HINT),
+                    );
+                } else if latest.engine_outdated() {
                     ui.label(
                         egui::RichText::new(&latest.engine_offered)
                             .color(amber)
@@ -729,37 +735,67 @@ impl App {
                     };
                     ui.label(egui::RichText::new(ins).strong().size(FONT_BODY));
                     ui.label(egui::RichText::new("→").weak().size(FONT_BODY));
-                    if ins_empty {
-                        ui.label(
+                    if se.offered.trim().is_empty() {
+                        let note_low = se.note.to_ascii_lowercase();
+                        let status_low = se.status.to_ascii_lowercase();
+                        let is_withdrawn = status_low == "withdrawn" || note_low.contains("withdrawn");
+                        let is_rollback = note_low.contains("rolled back") || note_low.contains("rollback");
+                        let is_warn = is_withdrawn || is_rollback;
+                        let badge = if is_withdrawn {
+                            i18n::t("（已撤回）")
+                        } else if is_rollback {
+                            i18n::t("（等待新版）")
+                        } else {
+                            i18n::t("（暂不可用）")
+                        };
+                        let resp = ui.label(
+                            egui::RichText::new(badge)
+                                .color(if is_warn { amber } else { ui.visuals().weak_text_color() })
+                                .size(FONT_HINT),
+                        );
+                        if !se.note.trim().is_empty() {
+                            resp.on_hover_text(se.note.trim());
+                        }
+                    } else if ins_empty {
+                        let resp = ui.label(
                             egui::RichText::new(&se.offered)
                                 .color(blue)
                                 .strong()
                                 .size(FONT_BODY),
                         );
+                        if !se.note.trim().is_empty() {
+                            resp.on_hover_text(se.note.trim());
+                        }
                         ui.label(
                             egui::RichText::new(i18n::t("（可安装）"))
                                 .color(blue)
                                 .size(FONT_HINT),
                         );
                     } else if se.outdated() {
-                        ui.label(
+                        let resp = ui.label(
                             egui::RichText::new(&se.offered)
                                 .color(amber)
                                 .strong()
                                 .size(FONT_BODY),
                         );
+                        if !se.note.trim().is_empty() {
+                            resp.on_hover_text(se.note.trim());
+                        }
                         ui.label(
                             egui::RichText::new(i18n::t("（有更新）"))
                                 .color(amber)
                                 .size(FONT_HINT),
                         );
                     } else {
-                        ui.label(
+                        let resp = ui.label(
                             egui::RichText::new(&se.offered)
                                 .color(green)
                                 .strong()
                                 .size(FONT_BODY),
                         );
+                        if !se.note.trim().is_empty() {
+                            resp.on_hover_text(se.note.trim());
+                        }
                         ui.label(
                             egui::RichText::new(i18n::t("（已是最新）"))
                                 .color(green)

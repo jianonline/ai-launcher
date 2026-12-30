@@ -430,10 +430,7 @@ pub fn download_asset(
                 }
             } else {
                 let detail = out.trim();
-                let low = detail.to_ascii_lowercase();
-                let range_err = low.contains("416")
-                    || low.contains("(33)")
-                    || low.contains("byte range");
+                let range_err = crate::model_hub::is_curl_range_retryable(0, None, detail);
                 let oversized = expected_size
                     .filter(|&n| n > 0)
                     .is_some_and(|want| {
@@ -565,7 +562,10 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
             if command -v python3 >/dev/null 2>&1; then \
               python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); bad=any((not i.filename) or i.filename.startswith((\"/\",\"\\\\\")) or (len(i.filename)>=2 and i.filename[1]==\":\" and i.filename[0].isalpha()) or (\"..\" in i.filename.replace(\"\\\\\",\"/\").split(\"/\")) or (((i.external_attr>>16)&0o170000)==0o120000) for i in z.infolist()); sys.exit(1 if bad else 0)' \"$1\" 2>/dev/null; \
             elif command -v unzip >/dev/null 2>&1; then \
-              ! unzip -Z -1 \"$1\" 2>/dev/null | grep -qE '^(/|\\\\|[A-Za-z]:)|(^|[/\\\\])\\.\\.([/\\\\]|$)'; \
+              _zl=$(unzip -Z -1 \"$1\" 2>/dev/null) || return 1; \
+              [ -n \"$_zl\" ] || return 1; \
+              ! printf '%s\\n' \"$_zl\" | grep -qE '^(/|\\\\|[A-Za-z]:)|(^|[/\\\\])\\.\\.([/\\\\]|$)'; \
+              ! unzip -Z -l \"$1\" 2>/dev/null | grep -qE '^l'; \
             else \
               return 1; \
             fi; \

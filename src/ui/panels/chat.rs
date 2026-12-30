@@ -17,6 +17,7 @@ pub(crate) struct ActiveChatTarget {
     pub(crate) model_key: String,
     pub(crate) model_name: String,
     pub(crate) engine: String,
+    pub(crate) strata_shape: String,
     pub(crate) port: String,
     pub(crate) running: bool,
     pub(crate) loading: bool,
@@ -226,6 +227,13 @@ impl App {
                     model_key: mkey,
                     model_name: m.name.clone(),
                     engine: if eng == "strata" { "strata" } else { "llama" }.to_string(),
+                    strata_shape: if eng == "strata" {
+                        script::identify_strata_model(m)
+                            .map(|si| si.shape)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
                     port,
                     running: r,
                     loading: l || launching,
@@ -284,6 +292,14 @@ impl App {
                     model_key: chat_key_for_script(&s),
                     model_name: s.name.clone(),
                     engine: if s.kind == ScriptKind::Strata { "strata" } else { "llama" }.to_string(),
+                    strata_shape: if s.kind == ScriptKind::Strata {
+                        s.strata_series
+                            .as_ref()
+                            .map(|si| si.shape.clone())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
                     port,
                     running: is_running,
                     loading: is_loading,
@@ -551,6 +567,7 @@ impl App {
             return;
         }
         let engine_owned = target.engine.clone();
+        let shape_owned = target.strata_shape.clone();
         let strata_target = target.strata_target.clone();
         let api_key_owned = target.api_key.clone();
         let no_api_key = target.no_api_key;
@@ -561,8 +578,12 @@ impl App {
         } else {
             self.chat_ui.thinking_effort.as_str()
         };
-        let eff_effort = script::normalize_thinking_effort_for_engine(&engine_owned, raw_effort)
-            .to_string();
+        let eff_effort = script::normalize_thinking_effort_for_engine_with_shape(
+            &engine_owned,
+            raw_effort,
+            &shape_owned,
+        )
+        .to_string();
         let cancel = Arc::new(AtomicBool::new(false));
         let buf = Arc::new(Mutex::new(ChatStreamBuf::default()));
         let cancel_bg = cancel.clone();
@@ -582,8 +603,9 @@ impl App {
                 &api_key_owned,
                 no_api_key,
             );
-            let res = script::stream_chat_completion(
+            let res = script::stream_chat_completion_with_shape(
                 &engine_owned,
+                &shape_owned,
                 &port_owned,
                 &system_prompt,
                 &req_msgs,
@@ -1636,6 +1658,35 @@ impl App {
 
                     // 思考程度开关：紧邻「附带图片」右侧，与当前引擎（Strata / llama.cpp）联动
                     let eff_is_strata = disp_engine.eq_ignore_ascii_case("strata");
+                    let stopped_shape: String = if eff_is_strata && matched_running.is_none() {
+                        viewed_model_key
+                            .as_deref()
+                            .and_then(|mk| {
+                                if let Some(mname) = mk.strip_prefix("m:") {
+                                    self.model_store
+                                        .models
+                                        .iter()
+                                        .find(|m| m.name == mname)
+                                        .and_then(script::identify_strata_model)
+                                        .map(|si| si.shape)
+                                } else if let Some(sp) = mk.strip_prefix("s:") {
+                                    self.scripts
+                                        .iter()
+                                        .find(|s| s.path.to_string_lossy() == sp)
+                                        .and_then(|s| s.strata_series.as_ref())
+                                        .map(|si| si.shape.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let cur_shape = matched_running
+                        .as_ref()
+                        .map(|t| t.strata_shape.as_str())
+                        .unwrap_or(stopped_shape.as_str());
                     let def_r = matched_running
                         .as_ref()
                         .map(|t| t.default_reasoning.as_str())
@@ -1644,10 +1695,15 @@ impl App {
                         .as_ref()
                         .map(|t| t.default_effort.as_str())
                         .unwrap_or("");
-                    let def_e = script::normalize_thinking_effort_for_engine(&disp_engine, raw_def_e);
-                    let cur_effort_norm = script::normalize_thinking_effort_for_engine(
+                    let def_e = script::normalize_thinking_effort_for_engine_with_shape(
+                        &disp_engine,
+                        raw_def_e,
+                        cur_shape,
+                    );
+                    let cur_effort_norm = script::normalize_thinking_effort_for_engine_with_shape(
                         &disp_engine,
                         &self.chat_ui.thinking_effort,
+                        cur_shape,
                     );
                     let effort_btn_lbl = match cur_effort_norm {
                         "" => {
@@ -1661,7 +1717,7 @@ impl App {
                                 i18n::t("思考：跟随引擎").to_string()
                             }
                         }
-                        "off" => i18n::t("思考：关闭").to_string(),
+                        "off" | "none" => i18n::t("思考：关闭").to_string(),
                         "minimal" => i18n::t("思考：极简").to_string(),
                         "low" => i18n::t("思考：低").to_string(),
                         "medium" => i18n::t("思考：中").to_string(),
@@ -1670,13 +1726,24 @@ impl App {
                         "max" => i18n::t("思考：最大").to_string(),
                         _ => i18n::t("思考：跟随引擎").to_string(),
                     };
-                    let strata_opts: [(&str, &str); 5] = [
-                        ("", i18n::t("跟随引擎")),
-                        ("off", i18n::t("关闭 (off)")),
-                        ("low", i18n::t("低 (low)")),
-                        ("high", i18n::t("高 (high)")),
-                        ("xhigh", i18n::t("极高 (xhigh)")),
-                    ];
+                    let strata_dynamic_opts: Vec<(&str, &str)> =
+                        model_store::strata_effort_choices(cur_shape)
+                            .iter()
+                            .map(|&(v, l)| {
+                                let label = match v {
+                                    "" => i18n::t("跟随引擎"),
+                                    "off" => i18n::t("关闭 (off)"),
+                                    "none" => i18n::t("关闭 (none)"),
+                                    "low" => i18n::t("低 (low)"),
+                                    "medium" => i18n::t("中 (medium)"),
+                                    "high" => i18n::t("高 (high)"),
+                                    "xhigh" => i18n::t("极高 (xhigh)"),
+                                    "max" => i18n::t("最大 (max)"),
+                                    _ => l,
+                                };
+                                (v, label)
+                            })
+                            .collect();
                     let llama_opts: [(&str, &str); 8] = [
                         ("", i18n::t("跟随引擎")),
                         ("off", i18n::t("关闭 (off)")),
@@ -1688,7 +1755,7 @@ impl App {
                         ("max", i18n::t("最大 (max)")),
                     ];
                     let opts: &[(&str, &str)] = if eff_is_strata {
-                        &strata_opts
+                        &strata_dynamic_opts
                     } else {
                         &llama_opts
                     };

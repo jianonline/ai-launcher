@@ -184,6 +184,7 @@ pub struct ModelCompanions {
     pub mtp: Option<String>,
     pub dflash: Option<String>,
     pub ngram: Option<String>,
+    pub engram: Option<String>,
     pub expert_profile: Option<String>,
     pub tokenizer: Option<String>,
 }
@@ -194,6 +195,7 @@ impl ModelCompanions {
             && self.mtp.is_none()
             && self.dflash.is_none()
             && self.ngram.is_none()
+            && self.engram.is_none()
             && self.expert_profile.is_none()
             && self.tokenizer.is_none()
     }
@@ -964,6 +966,7 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
     let mut mtp_cands: Vec<(u8, u8, usize, String, String)> = Vec::new();
     let mut dflash_cands: Vec<(u8, u8, usize, String, String)> = Vec::new();
     let mut ngram_cands: Vec<(u8, u8, usize, String, String)> = Vec::new();
+    let mut engram_cands: Vec<(u8, u8, usize, String, String)> = Vec::new();
     let mut expert_cands: Vec<(u8, usize, String, String)> = Vec::new();
     let mut tok_cands: Vec<(u8, usize, String, String)> = Vec::new();
 
@@ -1096,6 +1099,14 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
                     2
                 };
                 dflash_cands.push((ext_rank, tier_b, score, fname_low, path_str));
+            } else if tokens.contains(&"engram") && matches!(ext.as_str(), "gguf" | "strata" | "bin")
+            {
+                let ext_rank: u8 = if strata_model == (ext == "strata") {
+                    0
+                } else {
+                    1
+                };
+                engram_cands.push((ext_rank, tier_b, score, fname_low, path_str));
             } else if ext == "ngram"
                 || tokens.contains(&"ngram")
                 || tokens.contains(&"ngrm")
@@ -1165,6 +1176,17 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
             .then_with(|| a.3.cmp(&b.3))
     });
     out.ngram = ngram_cands
+        .into_iter()
+        .map(|(_, _, _, _, p)| p)
+        .find(|p| Path::new(p).is_file());
+
+    engram_cands.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    out.engram = engram_cands
         .into_iter()
         .map(|(_, _, _, _, p)| p)
         .find(|p| Path::new(p).is_file());

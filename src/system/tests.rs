@@ -101,6 +101,33 @@ mod core_tests {
             .find(|s| s.shape == "q4_lite")
             .unwrap();
         assert_eq!(q4_2.offered, "0.1.90");
+
+        // Strata 0.2.46：withdrawn / 自动回滚无 offered 时仍须保留 status 与 note/reasons，且不误报 outdated
+        let withdrawn_json = r#"{
+            "schema_version": 1,
+            "ok": true,
+            "feed": {"sequence": 173, "channel": "stable"},
+            "engine": {"installed": {"version": "0.1.97"}, "offered": {"version": "0.1.97"}},
+            "shape_engines": [
+                {"shape": "hy4", "component": "strata-hy4", "title": "Hy4.1-Flash", "installed": "0.1.95", "offered": null, "status": "none-for-this-pc", "reasons": ["Hy4.1-Flash 0.1.98 was withdrawn in the signed feed (crash)"]},
+                {"shape": "glimmer", "component": "strata-glimmer", "title": "Muse-Glimmer", "installed": "0.1.94", "offered": "", "status": "current", "note": "previously failed unproven startup and was rolled back; waiting for a newer version."}
+            ]
+        }"#;
+        let parsed3 = parse_strata_feed_check(withdrawn_json).expect("应保留 withdrawn/rollback 形状引擎条目");
+        assert_eq!(parsed3.shape_engines.len(), 2);
+        let hy4 = parsed3.shape_engines.iter().find(|s| s.shape == "hy4").unwrap();
+        assert!(hy4.offered.is_empty());
+        assert!(!hy4.outdated());
+        assert!(hy4.note.contains("withdrawn"), "{}", hy4.note);
+        let gl = parsed3.shape_engines.iter().find(|s| s.shape == "glimmer").unwrap();
+        assert!(!gl.outdated());
+        assert!(gl.note.contains("rolled back"), "{}", gl.note);
+
+        // 前导非 JSON 日志含 `{...}`、无 `"offered"` 键、reasons[0] 为空串仍须完整解析
+        let tricky = "warn: {\"hint\":\"ignore\"}\n{\"schema_version\":1,\"shape_engines\":[{\"shape\":\"hy4\",\"component\":\"strata-hy4\",\"installed\":\"0.1.95\",\"status\":\"none-for-this-pc\",\"reasons\":[\"\",\"withdrawn for crash\"]}]}";
+        let parsed4 = parse_strata_feed_check(tricky).expect("应容忍前导含花括号日志且省略 offered 键");
+        assert_eq!(parsed4.shape_engines.len(), 1);
+        assert_eq!(parsed4.shape_engines[0].note, "withdrawn for crash");
     }
 
     #[test]

@@ -5,6 +5,50 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.18] - 2026-12-30
+
+### 简体中文
+
+#### Strata 0.2.45–0.2.46 适配与四轮深度审计修复
+- **KV 驻留与弹性增长 (`src/script/tune/strata_cfg.rs`, `src/script/launch/direct.rs`, `src/script/tune/mod.rs`, `src/ui/tune/{model_strata,strata_script}.rs`)**：
+  - 放开 `NemoChonk` 与 `Hy4.1-Flash` 的 `--kv-resident`（含 `0` = 显式禁用自动常驻）与顶层 `kv_resident` 读写；支持 `--no-kv-grow` 与顶层 `kv_grow` 布尔往返。
+  - `apply_strata_tune` 按 shape 门控 Inkling 专属 flag 与 `--kv-resident`；一键显存配参放开 `strata-nemochonk` / `strata-hy4` 的 `allow_strata_kv_resident`；非 `--config` 脚本自动保存补齐 `kvr_ok` 校验守卫并更新 `kv_resident = "0"` 提示文案。
+- **Hy4.1-Flash / Qwen4 目录、伴生与视觉 (`src/script/tune/{strata_series,strata_cfg}.rs`, `src/script/companions.rs`, `src/ui/library/{cards,scanner}.rs`, `src/ui/panels/{model_form,script_detail}.rs`)**：
+  - 补齐 Hy4.1-Flash 官方 `ISTA-DASLab GSQ-RCO` 构建档位（及旧别名）与裸 `"hy4.1"`，补齐 Qwen4 14 个额外 Unsloth 构建名（Dynamic v3.5）。
+  - `ModelCompanions` 新增独立 `engram` 字段避免混入或抢占 `ngram`，并在卡片/表单/共享统计中展示 `Engram ✓`。
+  - 补齐 Hy4.1-Flash `--vision-shard` / `vision_mode` / `hy4_vision` / `hy4_engram` / `hy4_dfly` 读写、关闭再重开保留键与 `own_gguf_files.mmproj` 同步清理；`vis_flag_explicit_off` 识别 `--vision-mode off` 与顶层 `vision_mode: "off"`；导入脚本路径绝对化新增 `--vision-shard` 与 `--session-cache-dir`。
+  - 收紧 `exe` 的 `"hy4"` 匹配为可执行文件名，排除 `strata_cfg_is_qwen4_engine` 与其它 shape 的碰撞；`strata_config_args_are_compatible` 与 `repair_incompatible_strata_config_args` 统一覆盖 `user_args` / `args` / `args_written`；Qwen4 脚本详情徽章与 `model_detail.rs` 对齐。
+- **推理强度、聊天与遥测 (`src/model_store.rs`, `src/router.rs`, `src/script/metrics.rs`, `src/ui/panels/chat.rs`)**：
+  - 补齐 `"hy4"` 全链路 `effort` 家族映射（`none / low / high / max`）；`sync_active_profile` 切向 llama 时同步清理 `no_think` 别名；内置聊天按 Strata shape 归一化并动态生成下拉选项（含已停止模型兜底）。
+  - `http_get_auth_status` 统一归一化并校验端口（1–65535）。
+- **更新检测、健康修复、生命周期与安全 (`src/system/{strata,update_net}.rs`, `src/ui/settings/engines.rs`, `src/ui/library/health.rs`, `src/ui/helpers/cache.rs`, `src/ui/panels/model_detail.rs`, `src/script/launch/{export,stop}.rs`, `src/script/process.rs`, `src/update.rs`, `src/model_hub.rs`)**：
+  - `StrataShapeUpdate` 解析并保留 `status` / `note` / `reasons`（含 `withdrawn` 撤回与自动回滚等待新版状态）；设置页展示状态徽章与 hover 说明，主引擎 `offered` 为空时不再误标「已是最新」；`parse_json_value` 容忍前导含 `{` 日志并限制回溯次数。
+  - 修复 `StrataConfigDrift` 自动修复误清 `strata-*.json` 中模型库留空字段；Windows 导出 `.bat` 文件名清洗补齐 `& ^ % !`；停止失败时保留 PID / `launch_mark` / `port_override` 追踪。
+  - `update.rs` 复用 `model_hub::is_curl_range_retryable` 移除宽松 `"416"` 子串匹配；`build_unix_update_script` 的 `zip_safe()` `unzip` 回退校验退出码/非空输出并拦截 symlink；`cache.rs` 统一 `norm_path_cmp` 缓存键；自动 A/B 对比改为推理期后台采样峰值显存。
+  - `lang/en.json` 新增 7 条英文词条（共 2,415 键，0 重复，0 占位符不匹配）；新增/扩展回归测试（`cargo test --offline --bin ai-launcher`: **479 passed / 0 failed / 1 ignored**，`cargo clippy --offline --all-targets -- -D warnings`: 0 警告）。
+
+### English
+
+#### Strata 0.2.45–0.2.46 Adaptation & 4-Round Deep Audit Fixes
+- **KV Residency & Elastic Growth (`src/script/tune/strata_cfg.rs`, `src/script/launch/direct.rs`, `src/script/tune/mod.rs`, `src/ui/tune/{model_strata,strata_script}.rs`)**:
+  - Enabled `--kv-resident` (including `0` to disable auto-resident) and top-level `kv_resident` round-tripping for `NemoChonk` and `Hy4.1-Flash`, plus `--no-kv-grow` and top-level `kv_grow` boolean round-tripping.
+  - Gated Inkling-only flags and `--kv-resident` by shape in `apply_strata_tune`; enabled `allow_strata_kv_resident` for `strata-nemochonk` / `strata-hy4` in auto-tuning; added missing `kvr_ok` autosave guards for non-config Strata scripts and updated `kv_resident = "0"` hints.
+- **Hy4.1-Flash / Qwen4 Catalogs, Companions & Vision (`src/script/tune/{strata_series,strata_cfg}.rs`, `src/script/companions.rs`, `src/ui/library/{cards,scanner}.rs`, `src/ui/panels/{model_form,script_detail}.rs`)**:
+  - Added Hy4.1-Flash official `ISTA-DASLab GSQ-RCO` builds (plus legacy aliases and bare `"hy4.1"`) and 14 additional Qwen4 Unsloth builds (Dynamic v3.5).
+  - Split `ModelCompanions.engram` from `ngram` so `*Engram*` files never collide with or override N-gram companions, and wired `Engram ✓` chips and shared-companion counting.
+  - Added Hy4.1-Flash `--vision-shard` / `vision_mode` / `hy4_vision` / `hy4_engram` / `hy4_dfly` support, preserved `hy4_vision` across off→on toggles, cleaned matching `own_gguf_files.mmproj` on disable, treated `--vision-mode off` / `vision_mode: "off"` as disabled, and absolutized `--vision-shard` and `--session-cache-dir` on import.
+  - Scoped `"hy4"` executable matching to the basename only, prevented `strata_cfg_is_qwen4_engine` from matching other shapes, aligned `strata_config_args_are_compatible` and `repair_incompatible_strata_config_args` across `user_args`/`args`/`args_written`, and aligned Qwen4 script badges with `model_detail.rs`.
+- **Reasoning Effort, Chat & Telemetry (`src/model_store.rs`, `src/router.rs`, `src/script/metrics.rs`, `src/ui/panels/chat.rs`)**:
+  - Added full `"hy4"` `effort` normalization/choices (`none / low / high / max`), cleared `no_think` aliases when switching back to llama.cpp, and made built-in chat payloads and effort dropdowns shape-aware (including stopped-model fallback).
+  - Normalized and validated ports (1–65535) inside `http_get_auth_status`.
+- **Updater, Drift Repair, Lifecycle & Safety (`src/system/{strata,update_net}.rs`, `src/ui/settings/engines.rs`, `src/ui/library/health.rs`, `src/ui/helpers/cache.rs`, `src/ui/panels/model_detail.rs`, `src/script/launch/{export,stop}.rs`, `src/script/process.rs`, `src/update.rs`, `src/model_hub.rs`)**:
+  - Parsed and surfaced `status`/`note`/`reasons` on `shape_engines[]` (including `withdrawn` and auto-rollback states), stopped showing "up to date" when main `engine_offered` is empty, and hardened `parse_json_value` against braced log prefixes and quadratic backtracking.
+  - Fixed `StrataConfigDrift` auto-repair to overlay only drifted/non-empty fields instead of wiping untouched JSON keys; stripped `& ^ % !` from Windows exported `.bat` filenames; kept PID/`launch_mark`/`port_override` tracking when `kill_pid_tree` fails.
+  - Reused `model_hub::is_curl_range_retryable` in `update.rs`, hardened `build_unix_update_script`'s `unzip` fallback against empty/error output and symlinks, normalized `strata_cfg_*` cache keys with `norm_path_cmp`, and sampled peak VRAM during auto A/B benchmarks instead of only after completion.
+  - Updated `lang/en.json` (+7 keys, 2,415 total, 0 duplicates, 0 placeholder mismatches) and expanded regression tests (`cargo test --offline --bin ai-launcher`: **479 passed / 0 failed / 1 ignored**, `cargo clippy --offline --all-targets -- -D warnings`: 0 warnings).
+
+---
+
 ## [v1.5.17] - 2026-12-28
 
 ### 简体中文

@@ -1322,6 +1322,10 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant};
 
+    let port = normalize_port_token(port);
+    if port.is_empty() || port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+        return Err(0u16);
+    }
     let addr = format!("127.0.0.1:{}", port);
     let sock: SocketAddr = addr.parse().map_err(|_| 0u16)?;
     // 端口没开时本机可能丢包而不是回 RST，所以必须带超时，不能裸 connect
@@ -2103,6 +2107,7 @@ impl ThinkTagSplitter {
 /// - `"off" | "none"` -> `"off"`；
 /// - `engine == "strata"` 支持 `"low" | "high" | "xhigh"`（`minimal -> low`，`medium -> high`，`max -> xhigh`）；
 /// - `llama.cpp` 支持 `"minimal" | "low" | "medium" | "high" | "xhigh" | "max"`。
+#[cfg(test)]
 pub fn normalize_thinking_effort_for_engine(engine: &str, effort: &str) -> &'static str {
     normalize_thinking_effort_for_engine_with_shape(engine, effort, "")
 }
@@ -2140,6 +2145,13 @@ pub fn normalize_thinking_effort_for_engine_with_shape(
                 "xhigh" | "max" => "max",
                 _ => "",
             },
+            "hy4" => match e.as_str() {
+                "off" | "none" | "no_think" | "no-think" | "nothink" | "false" | "0" => "none",
+                "minimal" | "low" => "low",
+                "medium" | "high" => "high",
+                "xhigh" | "max" => "max",
+                _ => "",
+            },
             "nemochonk" => match e.as_str() {
                 "off" | "none" | "false" | "0" => "",
                 "minimal" | "low" => "low",
@@ -2170,8 +2182,27 @@ pub fn normalize_thinking_effort_for_engine_with_shape(
 }
 
 /// 构造 OpenAI `/v1/chat/completions` 请求 JSON，根据引擎类型附带思考开关/强度参数。
+#[cfg(test)]
 pub fn build_chat_completion_payload(
     engine: &str,
+    json_msgs: Vec<serde_json::Value>,
+    temperature: f32,
+    max_tokens: u32,
+    thinking_effort: &str,
+) -> serde_json::Value {
+    build_chat_completion_payload_with_shape(
+        engine,
+        "",
+        json_msgs,
+        temperature,
+        max_tokens,
+        thinking_effort,
+    )
+}
+
+pub fn build_chat_completion_payload_with_shape(
+    engine: &str,
+    shape: &str,
     json_msgs: Vec<serde_json::Value>,
     temperature: f32,
     max_tokens: u32,
@@ -2195,12 +2226,18 @@ pub fn build_chat_completion_payload(
     );
 
     let is_strata = engine.trim().eq_ignore_ascii_case("strata");
-    match normalize_thinking_effort_for_engine(engine, thinking_effort) {
+    let shape_low = shape.trim().to_ascii_lowercase();
+    let eff_norm = normalize_thinking_effort_for_engine_with_shape(engine, thinking_effort, &shape_low);
+    match eff_norm {
         "" => {}
-        "off" => {
+        "off" | "none" => {
             obj.insert(
                 "reasoning_effort".into(),
-                serde_json::json!(if is_strata { "off" } else { "none" }),
+                serde_json::json!(if is_strata && !matches!(shape_low.as_str(), "dsv41" | "hy4") {
+                    "off"
+                } else {
+                    "none"
+                }),
             );
             obj.insert(
                 "chat_template_kwargs".into(),
@@ -2226,10 +2263,11 @@ pub fn build_chat_completion_payload(
     serde_json::Value::Object(obj)
 }
 
-/// 流式发起 OpenAI `/v1/chat/completions` 对话请求，实时回调增量并支持随时取消。
+/// 流式发起 OpenAI `/v1/chat/completions` 对话请求（按 Strata shape 规范化 `reasoning_effort`）。
 #[allow(clippy::too_many_arguments)]
-pub fn stream_chat_completion(
+pub fn stream_chat_completion_with_shape(
     engine: &str,
+    shape: &str,
     port: &str,
     system_prompt: &str,
     messages: &[ChatCompletionMsg],
@@ -2330,8 +2368,9 @@ pub fn stream_chat_completion(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let payload = build_chat_completion_payload(
+    let payload = build_chat_completion_payload_with_shape(
         engine,
+        shape,
         json_msgs,
         temperature,
         max_tokens,

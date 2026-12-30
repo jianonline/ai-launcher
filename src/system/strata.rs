@@ -363,6 +363,10 @@ pub struct StrataShapeUpdate {
     pub component: String,
     pub installed: String,
     pub offered: String,
+    /// `strata update --check` 返回的状态（如 `available` / `current` / `none-for-this-pc`）
+    pub status: String,
+    /// 附加说明（如签名 feed 撤回 `withdrawn` 或自动回滚等待新版的原因）
+    pub note: String,
 }
 
 impl StrataShapeUpdate {

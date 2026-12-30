@@ -1316,7 +1316,8 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         "glimmer" | "dsv41" | "hy4" | "nemochonk" | "ling32"
     );
     let allow_inkling_flags = !is_qwen4 && !is_non_inkling_shape;
-    let allow_kv_resident = !is_non_inkling_shape;
+    // Strata 0.2.45+：Qwen4 主引擎、NemoChonk（全 4 后端）与 Hy4.1-Flash 均支持 `--kv-resident`
+    let allow_kv_resident = !matches!(shape_now, "glimmer" | "dsv41" | "ling32");
     if is_non_inkling_shape || shape_now == "inkling2" {
         extra_tokens.retain(|t| {
             let low = t.to_ascii_lowercase();
@@ -2677,11 +2678,10 @@ mod launch_direct_tests {
         assert!(qargs.iter().any(|a| a == "kv-resident=32k"), "Qwen4 keeps kv-resident: {qargs:?}");
         assert!(qargs.windows(2).any(|w| w[0] == "--temp" && w[1] == "0.6"), "{qargs:?}");
 
-        // Non-Inkling shapes: Glimmer, DSV41, NemoChonk — strip Inkling-only AND --kv-resident
+        // Non-Inkling shapes: Glimmer, DSV41 strip Inkling-only AND --kv-resident
         for (name, path) in [
             ("Muse-Glimmer", "/models/muse-glimmer.strata"),
             ("DeepSeek41", "/models/deepseek41.strata"),
-            ("NemoChonk", "/models/nemochonk.strata"),
         ] {
             let m = LlamaModel {
                 name: name.into(),
@@ -2707,6 +2707,36 @@ mod launch_direct_tests {
                     || a.starts_with("STRATA_INK_KV_PREALLOC")),
                 "{name} must drop inkling --set entries: {args:?}"
             );
+            assert!(args.windows(2).any(|w| w[0] == "--temp" && w[1] == "0.6"), "{args:?}");
+        }
+
+        // Strata 0.2.45+: NemoChonk and Hy4.1-Flash strip Inkling-only flags, keep --kv-resident
+        for (name, path) in [
+            ("NemoChonk", "/models/nemochonk.strata"),
+            ("Hy4.1-Flash-GSQ-RCO-IQ2_XXS", "/models/hy41.gguf"),
+        ] {
+            let m = LlamaModel {
+                name: name.into(),
+                path: path.into(),
+                engine: "strata".into(),
+                params: base_params(),
+                ..Default::default()
+            };
+            let args = build_strata_direct_args_with_key(&m, "8196", false, "");
+            for forbidden in [
+                "--turbo",
+                "--turbo-max",
+                "--fast-kernels",
+                "--kv-prealloc",
+                "--kv-offload",
+            ] {
+                assert!(!args.iter().any(|a| a == forbidden), "{name} must drop {forbidden}: {args:?}");
+            }
+            assert!(
+                !args.iter().any(|a| a.starts_with("kv-offload=") || a.starts_with("STRATA_INK_KV_PREALLOC")),
+                "{name} must drop inkling --set entries: {args:?}"
+            );
+            assert!(args.iter().any(|a| a == "kv-resident=32k"), "{name} keeps kv-resident: {args:?}");
             assert!(args.windows(2).any(|w| w[0] == "--temp" && w[1] == "0.6"), "{args:?}");
         }
 

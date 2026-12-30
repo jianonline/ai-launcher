@@ -1438,6 +1438,13 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
     out = remove_kv_flag_non_comment(&out, "--vram-reserve");
     let cmd_lines = parse_strata_cmd_lines(&out);
     let shape = extract_strata_script_shape_from_lines(&cmd_lines, &out);
+    let is_qwen4 = shape == "q4_lite";
+    let is_non_inkling_shape = matches!(
+        shape.as_str(),
+        "glimmer" | "dsv41" | "hy4" | "nemochonk" | "ling32"
+    );
+    let allow_inkling_flags = !is_qwen4 && !is_non_inkling_shape;
+    let allow_kv_resident = !matches!(shape.as_str(), "glimmer" | "dsv41" | "ling32");
     let norm_effort = crate::model_store::normalize_effort_for_strata_shape(&p.effort, &shape)
         .unwrap_or_default();
     let norm_mtp = {
@@ -1482,18 +1489,20 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         }
     }
 
-    // 加速模式：--turbo 与 --turbo-max 互斥，先清旧再按需写回
+    // 加速模式：--turbo 与 --turbo-max 互斥（仅 Inkling / 兼容引擎支持）
     out = remove_bool_flag_non_comment(&out, "--turbo-max");
     out = remove_bool_flag_non_comment(&out, "--turbo");
-    match p.turbo.trim() {
-        "turbo" => out = insert_after_launch(&out, "--turbo"),
-        "turbo-max" => out = insert_after_launch(&out, "--turbo-max"),
-        _ => {}
+    if allow_inkling_flags {
+        match p.turbo.trim() {
+            "turbo" => out = insert_after_launch(&out, "--turbo"),
+            "turbo-max" => out = insert_after_launch(&out, "--turbo-max"),
+            _ => {}
+        }
     }
 
-    // 独立布尔开关
+    // 独立布尔开关（--fast-kernels 仅 Inkling / 兼容引擎支持）
     for (flag, enabled) in [
-        ("--fast-kernels", p.fast_kernels),
+        ("--fast-kernels", p.fast_kernels && allow_inkling_flags),
         ("--deterministic", p.deterministic),
         ("--tune-allow-small", p.tune_allow_small),
         ("--no-api-key", p.no_api_key),
@@ -1504,11 +1513,11 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         }
     }
 
-    // KV 预分配（v0.2.24+）：统一写为 --set STRATA_INK_KV_PREALLOC=1，先清旧格式
+    // KV 预分配（v0.2.24+）：统一写为 --set STRATA_INK_KV_PREALLOC=1，仅 Inkling / 兼容引擎写入
     out = remove_bool_flag_non_comment(&out, "--kv-prealloc");
     out = remove_set_key_non_comment(&out, "STRATA_INK_KV_PREALLOC");
     out = remove_set_key_non_comment(&out, "kv-prealloc");
-    if p.kv_prealloc {
+    if p.kv_prealloc && allow_inkling_flags {
         out = insert_after_launch(&out, "--set STRATA_INK_KV_PREALLOC=1");
     }
 
@@ -1516,16 +1525,16 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
     out = remove_bool_flag_non_comment(&out, "--lazy");
     out = remove_set_key_non_comment(&out, "lazy-load");
 
-    // KV 卸载 / 空闲卸载 / 流式 KV 常驻：统一写为 --set <key>=<val>
-    for (cli_flag, set_key, raw) in [
-        ("--kv-offload", "kv-offload", &p.kv_offload),
-        ("--idle-unload", "idle-unload", &p.idle_unload),
-        ("--kv-resident", "kv-resident", &p.kv_resident),
+    // KV 卸载 / 空闲卸载 / 流式 KV 常驻：统一写为 --set <key>=<val>（按引擎 shape 门控）
+    for (cli_flag, set_key, raw, allowed) in [
+        ("--kv-offload", "kv-offload", &p.kv_offload, allow_inkling_flags),
+        ("--idle-unload", "idle-unload", &p.idle_unload, true),
+        ("--kv-resident", "kv-resident", &p.kv_resident, allow_kv_resident),
     ] {
         out = remove_kv_flag_non_comment(&out, cli_flag);
         out = remove_set_key_non_comment(&out, set_key);
         let v = raw.trim();
-        if !v.is_empty() && !v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if allowed && !v.is_empty() && !v.chars().any(|c| c.is_whitespace() || c.is_control()) {
             let out_val = if set_key == "idle-unload" {
                 match v.parse::<u64>() {
                     Ok(mins) => mins.saturating_mul(60).to_string(),

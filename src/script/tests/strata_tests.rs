@@ -1101,7 +1101,8 @@ fn test_nemochonk_auxiliary_companions_and_config_roundtrip() {
     assert!(uargs.windows(2).any(|w| w == ["--kv", "q8_0"]), "{uargs:?}");
     assert!(!uargs.contains(&"--turbo"), "{uargs:?}");
     assert!(!uargs.contains(&"--kv-offload"), "{uargs:?}");
-    assert!(!uargs.contains(&"--kv-resident"), "{uargs:?}");
+    // Strata 0.2.45+：NemoChonk 全 4 后端正式支持 --kv-resident
+    assert!(uargs.windows(2).any(|w| w == ["--kv-resident", "8192"]), "{uargs:?}");
     assert!(!uargs.contains(&"--batch"), "{uargs:?}");
 
     // 视觉读写（nemochonk_vision / nemochonk_vision_device）
@@ -2866,6 +2867,391 @@ fn test_strata_glimmer_dsv41_vision_and_companions() {
     .unwrap();
     let off_comps = load_strata_config_companions(&off_cfg);
     assert!(!off_comps.iter().any(|(l, _, _)| l == "DSpark-3"), "{off_comps:?}");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_strata_0246_kv_resident_hy4_qwen4_and_companions() {
+    let td = std::env::temp_dir().join(format!(
+        "ai_launcher_strata_0246_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+
+    // 1. Hy4.1-Flash GSQ-RCO 与别名识别
+    for (fname, expected_build) in [
+        ("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf", "GSQ-RCO-IQ2_XXS"),
+        ("Hy4.1-flash-GSQ-RCO-IQ2_S.gguf", "GSQ-RCO-IQ2_S"),
+        ("Hy4.1-flash-GSQ-RCO-Q2_K_XL.gguf", "GSQ-RCO-Q2_K_XL"),
+        ("Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf", "GSQ-RCO-Q3_K_S"),
+        ("Hy4.1-flash-GSQ-RCO-3.5.gguf", "GSQ-RCO-3.5"),
+    ] {
+        let si = identify_strata_series_from_fields(
+            "hy4flash",
+            "component:strata-hy4",
+            fname,
+            &format!("E:\\models\\{fname}"),
+        )
+        .expect("should identify hy4.1 GSQ-RCO");
+        assert_eq!(si.series, "Hy4.1-Flash", "{fname}");
+        assert_eq!(si.cli_family, Some("hy4-flash"), "{fname}");
+        assert_eq!(si.cli_build, Some(expected_build), "{fname}");
+    }
+
+    // 2. Qwen4 额外 Unsloth 构建识别
+    for (fname, expected_build) in [
+        ("Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", "UD-IQ1_S"),
+        ("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf", "UD-IQ2_XS"),
+        ("Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf", "UD-Q2_K_XL"),
+        ("Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf", "UD-IQ4_NL"),
+        ("Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf", "UD-Q4_K_S"),
+        ("Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", "UD-Q6_K"),
+        ("Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", "Q8_0"),
+        ("Qwen4-35B-A3B-AD-Uncensored-Q8_0-00001-of-00002.gguf", "AD-Uncensored-Q8_0"),
+    ] {
+        let si = identify_strata_series_from_fields(
+            "qwen4exp",
+            "component:strata-q4-lite",
+            fname,
+            &format!("E:\\models\\{fname}"),
+        )
+        .expect("should identify qwen4 build");
+        assert_eq!(si.cli_family, Some("qwen4-35b-a3b"), "{fname}");
+        assert_eq!(si.cli_build, Some(expected_build), "{fname}");
+    }
+
+    // 3. Hy4.1-Flash 顶层 kv_resident / kv_grow / hy4_engram / hy4_dfly / hy4_vision / vision_mode 读写与伴生识别
+    let eng = td.join("Hy4.1-flash-Engram-BF16.gguf");
+    let dfly = td.join("dfly-Hy4.1-flash-Q8_0.gguf");
+    let vis = td.join("mmproj-Hy4.1-flash-Q8_0.gguf");
+    std::fs::write(&eng, b"e").unwrap();
+    std::fs::write(&dfly, b"d").unwrap();
+    std::fs::write(&vis, b"v").unwrap();
+    let hy_cfg = td.join("strata-hy41.json");
+    std::fs::write(
+        &hy_cfg,
+        serde_json::json!({
+            "exe": "component:strata-hy4",
+            "arch": "hy4-flash",
+            "kv_resident": 0,
+            "kv_grow": true,
+            "hy4_engram": eng.display().to_string(),
+            "hy4_dfly": dfly.display().to_string(),
+            "hy4_vision": vis.display().to_string(),
+            "vision_mode": "gpu",
+            "args": ["--model", "E:\\models\\Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let p0 = load_strata_params_from_config(&hy_cfg).unwrap();
+    assert_eq!(p0.kv_resident, "0");
+    let v0 = load_strata_vision_from_config(&hy_cfg).unwrap();
+    assert!(v0.enabled && v0.gpu);
+    assert_eq!(v0.mmproj, vis.display().to_string());
+    let ex0 = load_strata_extra_from_config(&hy_cfg).unwrap();
+    assert!(ex0.kv_grow);
+    let comps = load_strata_config_companions(&hy_cfg);
+    assert!(comps.iter().any(|(l, _, ok)| l == "Engram" && *ok), "{comps:?}");
+    assert!(comps.iter().any(|(l, _, ok)| l == "DFly2.1" && *ok), "{comps:?}");
+    assert!(comps.iter().any(|(l, _, ok)| l == "视觉" && *ok), "{comps:?}");
+
+    // 保存 kv_resident=16k 到 Hy4.1-Flash：保留并同步顶层 kv_resident=16384
+    let mut p1 = p0;
+    p1.kv_resident = "16k".to_string();
+    p1.turbo = "turbo".to_string();
+    let ignored = save_strata_params_to_config(&hy_cfg, &p1).unwrap();
+    assert!(ignored.iter().any(|s| s.contains("turbo")), "{ignored:?}");
+    assert!(!ignored.iter().any(|s| s.contains("kv-resident")), "{ignored:?}");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
+    assert_eq!(saved["kv_resident"].as_u64(), Some(16384));
+    let ua: Vec<&str> = saved["user_args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(ua.windows(2).any(|w| w == ["--kv-resident", "16384"]), "{ua:?}");
+
+    // 关闭 kv_grow 同步顶层 kv_grow=false
+    let mut ex1 = ex0;
+    ex1.kv_grow = false;
+    save_strata_extra_to_config(&hy_cfg, &ex1).unwrap();
+    let saved_ex: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
+    assert_eq!(saved_ex["kv_grow"].as_bool(), Some(false));
+    assert!(!load_strata_extra_from_config(&hy_cfg).unwrap().kv_grow);
+
+    // 4. --no-kv-grow CLI 优先级高于顶层 kv_grow=true
+    let nkg_cfg = td.join("strata-no-kv-grow.json");
+    std::fs::write(
+        &nkg_cfg,
+        serde_json::json!({
+            "exe": "component:strata-nemochonk",
+            "arch": "nemochonk",
+            "kv_grow": true,
+            "args": ["--model", "nc.gguf", "--no-kv-grow"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(!load_strata_extra_from_config(&nkg_cfg).unwrap().kv_grow);
+
+    // 5. Glimmer 仍剥离 --kv-resident
+    let gl_cfg = td.join("strata-glimmer-kvr.json");
+    std::fs::write(
+        &gl_cfg,
+        serde_json::json!({
+            "exe": "component:strata-glimmer",
+            "arch": "muse-glimmer",
+            "args": ["--model", "gl.gguf"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut glp = load_strata_params_from_config(&gl_cfg).unwrap();
+    glp.kv_resident = "8k".to_string();
+    let gl_ignored = save_strata_params_to_config(&gl_cfg, &glp).unwrap();
+    assert!(gl_ignored.iter().any(|s| s.contains("kv-resident")), "{gl_ignored:?}");
+
+    // 6. companions.rs：*Engram*.gguf 归入 engram，不污染或抢占真实 ngram
+    let hy_model = td.join("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf");
+    let true_ng = td.join("Hy4.1-flash-ngram.gguf");
+    std::fs::write(&hy_model, b"m").unwrap();
+    std::fs::write(&true_ng, b"n").unwrap();
+    let found = crate::script::companions::find_model_companions(&hy_model.display().to_string());
+    assert!(
+        found.engram.as_deref().is_some_and(|p| p.contains("Engram")),
+        "{found:?}"
+    );
+    assert!(
+        found.ngram.as_deref().is_some_and(|p| p.contains("ngram") && !p.contains("Engram")),
+        "{found:?}"
+    );
+
+    // 7. Hy4.1-Flash 视觉保存走 --vision-shard / --vision-mode + 顶层 vision_mode / hy4_vision，关闭再重开不丢键，且同步 own_gguf_files.mmproj
+    let vis_new = td.join("mmproj-Hy4.1-flash-bf16.gguf");
+    std::fs::write(&vis_new, b"v2").unwrap();
+    save_strata_vision_to_config(
+        &hy_cfg,
+        &StrataVisionConfig {
+            enabled: true,
+            mmproj: vis_new.display().to_string(),
+            gpu: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hv_on: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
+    assert!(hv_on.get("vision").is_none(), "Hy4.1 不应写入旧 vision 对象");
+    assert_eq!(hv_on["vision_mode"].as_str(), Some("cpu"));
+    assert_eq!(hv_on["hy4_vision"].as_str(), Some(vis_new.display().to_string().as_str()));
+    let hv_args: Vec<&str> = hv_on["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(hv_args.windows(2).any(|w| w == ["--vision-shard", vis_new.to_str().unwrap()]), "{hv_args:?}");
+    assert!(hv_args.windows(2).any(|w| w == ["--vision-mode", "cpu"]), "{hv_args:?}");
+
+    save_strata_vision_to_config(
+        &hy_cfg,
+        &StrataVisionConfig {
+            enabled: false,
+            mmproj: vis_new.display().to_string(),
+            gpu: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hv_off: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
+    assert!(hv_off.get("vision_mode").is_none());
+    assert!(hv_off.get("hy4_vision").is_none());
+    let hv_off_args: Vec<&str> = hv_off["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!hv_off_args.contains(&"--vision-shard") && !hv_off_args.contains(&"--vision-mode"), "{hv_off_args:?}");
+
+    // 关闭后再重开视觉须恢复 hy4_vision 并同步 own_gguf_files.mmproj
+    let mut hv_with_own = hv_off;
+    hv_with_own["own_gguf_files"] = serde_json::json!({"mmproj": "old.gguf"});
+    std::fs::write(&hy_cfg, hv_with_own.to_string()).unwrap();
+    save_strata_vision_to_config(
+        &hy_cfg,
+        &StrataVisionConfig {
+            enabled: true,
+            mmproj: vis_new.display().to_string(),
+            gpu: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hv_reopen: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
+    assert_eq!(hv_reopen["hy4_vision"].as_str(), Some(vis_new.to_str().unwrap()));
+    assert_eq!(hv_reopen["own_gguf_files"]["mmproj"].as_str(), Some(vis_new.to_str().unwrap()));
+    assert_eq!(hv_reopen["vision_mode"].as_str(), Some("gpu"));
+
+    // 8. absolutize_imported_script_paths 绝对化 --vision-shard，不误改 --session-cache-dir off
+    let bat_hy = "@echo off\r\nstrata.exe --vision-shard \"mmproj-Hy4.1-flash-Q8_0.gguf\" --session-cache-dir off\r\n";
+    let abs_hy = absolutize_imported_script_paths(bat_hy, &td);
+    assert!(abs_hy.contains(&vis.display().to_string()) || abs_hy.contains("mmproj-Hy4.1-flash-Q8_0.gguf"), "{abs_hy}");
+    assert!(abs_hy.contains("--session-cache-dir off"), "{abs_hy}");
+    let vis_token = abs_hy
+        .split("--vision-shard ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or("")
+        .trim_matches('"');
+    assert!(std::path::Path::new(vis_token).is_absolute(), "{abs_hy}");
+
+    // 9. hy4 effort 映射 + vision_mode=off 显式关闭 + --vision-shard 伴生读取
+    assert_eq!(crate::model_store::normalize_effort_for_strata_shape("xhigh", "hy4").as_deref(), Some("max"));
+    assert_eq!(crate::model_store::normalize_effort_for_strata_shape("off", "hy4").as_deref(), Some("none"));
+    assert_eq!(crate::script::normalize_thinking_effort_for_engine_with_shape("strata", "max", "hy4"), "max");
+    let hy_pay = crate::script::build_chat_completion_payload_with_shape("strata", "hy4", vec![], 0.7, 256, "off");
+    assert_eq!(hy_pay["reasoning_effort"].as_str(), Some("none"));
+
+    let vis_off_cfg = td.join("strata-hy4-voff.json");
+    std::fs::write(
+        &vis_off_cfg,
+        serde_json::json!({
+            "exe": "component:strata",
+            "family": "hy4.1-flash",
+            "model_name": "qwen4-renamed-hy41",
+            "vision_mode": "off",
+            "args": ["--model", "m.gguf", "--vision-shard", vis.display().to_string(), "--parallel", "1", "--prompt-cache-spread"],
+            "args_written": ["--model", "m.gguf", "--parallel", "1", "--prompt-cache-spread"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let voff = load_strata_vision_from_config(&vis_off_cfg).unwrap();
+    assert!(!voff.enabled, "vision_mode=off 应判定为关闭视觉: {voff:?}");
+    assert!(
+        load_strata_config_companions(&vis_off_cfg)
+            .iter()
+            .any(|(l, _, ok)| l == "视觉" && *ok),
+        "load_strata_config_companions 应读取 --vision-shard"
+    );
+    // 10. repair_incompatible_strata_config_args 同步清理 base args/args_written 且 Hy4 不被误判为 Qwen4
+    assert!(repair_incompatible_strata_config_args(&vis_off_cfg));
+    let repaired: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&vis_off_cfg).unwrap()).unwrap();
+    let rargs: Vec<&str> = repaired["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!rargs.contains(&"--prompt-cache-spread"), "{rargs:?}");
+    assert!(rargs.contains(&"--parallel"), "Hy4 不应被误判为 Qwen4 而改成 --batch: {rargs:?}");
+    assert!(!rargs.contains(&"--batch"), "{rargs:?}");
+
+    // 11. apply_strata_tune 对非 Inkling shape 门控 Inkling flag 与 --kv-resident
+    let base_gl = "@echo off\r\nstrata launch --family glimmer --model GSQ-RCO-IQ3_S --no-tui\r\n";
+    let mut gl_tp = StrataTuneParams {
+        turbo: "turbo".into(),
+        fast_kernels: true,
+        kv_prealloc: true,
+        kv_offload: "auto".into(),
+        kv_resident: "16k".into(),
+        effort: "medium".into(),
+        ..Default::default()
+    };
+    let tuned_gl = apply_strata_tune(base_gl, &gl_tp);
+    assert!(!tuned_gl.contains("--turbo"), "{tuned_gl}");
+    assert!(!tuned_gl.contains("--fast-kernels"), "{tuned_gl}");
+    assert!(!tuned_gl.contains("STRATA_INK_KV_PREALLOC"), "{tuned_gl}");
+    assert!(!tuned_gl.contains("kv-offload="), "{tuned_gl}");
+    assert!(!tuned_gl.contains("kv-resident="), "{tuned_gl}");
+    assert!(tuned_gl.contains("--effort medium"), "{tuned_gl}");
+
+    gl_tp.effort = "xhigh".into();
+    let base_hy = "@echo off\r\nstrata launch --family hy4-flash --model GSQ-RCO-IQ2_XXS --no-tui\r\n";
+    let tuned_hy = apply_strata_tune(base_hy, &gl_tp);
+    assert!(!tuned_hy.contains("--turbo"), "{tuned_hy}");
+    assert!(tuned_hy.contains("kv-resident=16k"), "{tuned_hy}");
+    assert!(tuned_hy.contains("--effort max"), "{tuned_hy}");
+
+    // 12. strata_config_args_are_compatible 同步检查 args / args_written
+    let ro_cfg = td.join("strata-ro-incompat.json");
+    std::fs::write(
+        &ro_cfg,
+        serde_json::json!({
+            "exe": "component:strata-glimmer",
+            "arch": "muse-glimmer",
+            "args": ["--model", "gl.gguf", "--prompt-cache-spread"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(!strata_config_args_are_compatible(&ro_cfg));
+
+    // 13. 非 Hy4 配置 exe 父目录含 "hy4" 子串不得误判为 Hy4
+    let dir_hy4_cfg = td.join("strata-qwen4-in-hy4-dir.json");
+    std::fs::write(
+        &dir_hy4_cfg,
+        serde_json::json!({
+            "exe": "C:\\Users\\hy4\\strata\\strata.exe",
+            "arch": "qwen4exp",
+            "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+            "args": ["--model", "q4.gguf", "--batch", "2"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(strata_config_args_are_compatible(&dir_hy4_cfg));
+    let dir_p = load_strata_params_from_config(&dir_hy4_cfg).unwrap();
+    assert_eq!(dir_p.parallel, "2", "父目录含 hy4 不得误判而改读 --parallel");
+
+    // 14. Hy4 关闭视觉同步清理与 hy4_vision 一致的 own_gguf_files.mmproj
+    let hv_clean_cfg = td.join("strata-hy4-clean-own.json");
+    std::fs::write(
+        &hv_clean_cfg,
+        serde_json::json!({
+            "exe": "component:strata-hy4",
+            "arch": "hy4-flash",
+            "hy4_vision": vis.display().to_string(),
+            "vision_mode": "gpu",
+            "own_gguf_files": {"mmproj": vis.display().to_string()},
+            "args": ["--model", "hy4.gguf", "--vision-shard", vis.display().to_string(), "--vision-mode", "gpu"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    save_strata_vision_to_config(
+        &hv_clean_cfg,
+        &StrataVisionConfig {
+            enabled: false,
+            mmproj: vis.display().to_string(),
+            gpu: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hv_cleaned: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hv_clean_cfg).unwrap()).unwrap();
+    assert!(hv_cleaned["own_gguf_files"].get("mmproj").is_none(), "{hv_cleaned:?}");
+
+    // 15. Windows 导出文件名清理 & ^ % !
+    let mut bad_m = crate::model_store::LlamaModel {
+        name: "Qwen & 100% Fast! v2^".into(),
+        path: hy_model.display().to_string(),
+        engine: "strata".into(),
+        ..Default::default()
+    };
+    bad_m.port = "8192".into();
+    let exp_dir = td.join("exported");
+    std::fs::create_dir_all(&exp_dir).unwrap();
+    let exp_path = crate::script::launch::export_model_to_script_with_strata_entry(
+        &exp_dir,
+        true,
+        "",
+        "",
+        &bad_m,
+        None,
+    )
+    .unwrap();
+    let exp_name = exp_path.file_name().unwrap().to_string_lossy();
+    for ch in ['&', '^', '%', '!'] {
+        assert!(!exp_name.contains(ch), "导出文件名不应含 {ch}: {exp_name}");
+    }
 
     let _ = std::fs::remove_dir_all(&td);
 }

@@ -972,7 +972,7 @@ fn strata_cfg_shape_cell() -> &'static std::sync::Mutex<StrataCfgShapeMap> {
 
 pub(crate) fn invalidate_strata_cfg_companions_cache(cfg_path: &std::path::Path) {
     use std::sync::atomic::Ordering;
-    let key = cfg_path.display().to_string();
+    let key = crate::script::norm_path_cmp(&cfg_path.display().to_string());
     STRATA_CFG_COMPANIONS_GEN.fetch_add(1, Ordering::AcqRel);
     strata_cfg_companions_cell()
         .lock()
@@ -994,7 +994,7 @@ pub(crate) fn strata_cfg_shape_cached(ctx: &egui::Context, cfg_path: &std::path:
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = cfg_path.display().to_string();
+    let key = crate::script::norm_path_cmp(&cfg_path.display().to_string());
     if key.is_empty() {
         return String::new();
     }
@@ -1054,7 +1054,7 @@ pub(crate) fn strata_cfg_legacy_q4_cached(ctx: &egui::Context, cfg_path: &std::p
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = cfg_path.display().to_string();
+    let key = crate::script::norm_path_cmp(&cfg_path.display().to_string());
     if key.is_empty() {
         return false;
     }
@@ -1115,7 +1115,7 @@ pub(crate) fn strata_cfg_companions_cached(
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = cfg_path.display().to_string();
+    let key = crate::script::norm_path_cmp(&cfg_path.display().to_string());
     if key.is_empty() {
         return Vec::new();
     }

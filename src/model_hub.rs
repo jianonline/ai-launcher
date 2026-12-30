@@ -944,7 +944,7 @@ fn discard_corrupt_gguf_part(part: &Path) -> bool {
 
 /// 判断首次 `curl -C -` 失败是否属于服务端/代理不支持 Range（HTTP 416 / curl 退出码 33），
 /// 满足时应清理可能残留的 `.part` 并关闭 `-C -` 重试（即使 curl 在创建 `.part` 前就因 416/33 退出）。
-fn is_curl_range_retryable(attempt: u8, exit_code: Option<i32>, stderr: &str) -> bool {
+pub(crate) fn is_curl_range_retryable(attempt: u8, exit_code: Option<i32>, stderr: &str) -> bool {
     if attempt != 0 {
         return false;
     }

@@ -1392,10 +1392,31 @@ impl App {
                         } else {
                             script::port_api_key_for(&port)
                         };
+                        let stop_vram = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let peak_vram_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+                        let sample_vram = || {
+                            let st = system::SystemStatus::probe();
+                            crate::ui::panels::telemetry_chart::parse_vram_pair(&st.vram).0
+                        };
+                        let v0 = sample_vram();
+                        peak_vram_bits.store(v0.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        let stop_s = std::sync::Arc::clone(&stop_vram);
+                        let peak_s = std::sync::Arc::clone(&peak_vram_bits);
+                        let sampler = std::thread::spawn(move || {
+                            while !stop_s.load(std::sync::atomic::Ordering::Relaxed) {
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                                let v = sample_vram();
+                                let cur = f32::from_bits(peak_s.load(std::sync::atomic::Ordering::Relaxed));
+                                if v.is_finite() && v > cur {
+                                    peak_s.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        });
                         let res = script::quick_chat_bench_stream(&port, &prompt, bearer.as_deref(), 128);
-                        let sys_st = system::SystemStatus::probe();
-                        let (peak_vram, _) =
-                            crate::ui::panels::telemetry_chart::parse_vram_pair(&sys_st.vram);
+                        stop_vram.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = sampler.join();
+                        let v_end = sample_vram();
+                        let peak_vram = f32::from_bits(peak_vram_bits.load(std::sync::atomic::Ordering::Relaxed)).max(v_end);
                         let _ = script::stop_llama_direct(&m_eng);
                         std::thread::sleep(std::time::Duration::from_millis(600));
                         let r = res?;

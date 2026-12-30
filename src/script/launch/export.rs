@@ -89,7 +89,10 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         .chars()
         .map(|c| {
             if c.is_control()
-                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || matches!(
+                    c,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '&' | '^' | '%' | '!'
+                )
                 || c.is_whitespace()
             {
                 '-'

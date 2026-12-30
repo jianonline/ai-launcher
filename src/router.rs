@@ -799,6 +799,13 @@ fn normalize_strata_request_body_for_model_with_shape(
                 "max" | "xhigh" => Some("max"),
                 _ => None,
             },
+            "hy4" => match low.as_str() {
+                "none" | "off" | "no_think" | "no-think" | "nothink" => Some("none"),
+                "minimal" | "low" => Some("low"),
+                "medium" | "high" => Some("high"),
+                "max" | "xhigh" => Some("max"),
+                _ => None,
+            },
             _ => match low.as_str() {
                 "none" | "off" => Some("off"),
                 "minimal" | "low" => Some("low"),
@@ -831,7 +838,7 @@ fn normalize_strata_request_body_for_model_with_shape(
                         changed = true;
                     }
                 }
-                "dsv41" => {
+                "dsv41" | "hy4" => {
                     obj.insert(
                         "reasoning_effort".to_string(),
                         serde_json::Value::String("none".to_string()),
@@ -3881,11 +3888,33 @@ mod tests {
 
         let hy = mk_model("Hy4.1-flash-IQ2_CH", "hy4.gguf", "strata");
         let hy_out: serde_json::Value = serde_json::from_slice(
-            &normalize_strata_request_body_for_model(br#"{"model":"hy","logprobs":true}"#, &hy)
-                .unwrap(),
+            &normalize_strata_request_body_for_model(
+                br#"{"model":"hy","logprobs":true,"reasoning_effort":"xhigh"}"#,
+                &hy,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(hy_out.get("logprobs").is_none());
+        assert_eq!(hy_out["reasoning_effort"].as_str(), Some("max"));
+        let hy_off: serde_json::Value = serde_json::from_slice(
+            &normalize_strata_request_body_for_model(
+                br#"{"model":"hy","reasoning_effort":"no_think"}"#,
+                &hy,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hy_off["reasoning_effort"].as_str(), Some("none"));
+        let hy_disable: serde_json::Value = serde_json::from_slice(
+            &normalize_strata_request_body_for_model(
+                br#"{"model":"hy","enable_thinking":false}"#,
+                &hy,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hy_disable["reasoning_effort"].as_str(), Some("none"));
 
         // NemoChonk 关闭思考时应同步剥离 reasoning_budget，且重命名模型可通过 shape_override 生效
         let nc_off_out: serde_json::Value = serde_json::from_slice(

@@ -170,7 +170,9 @@ pub fn check_strata_latest(token: Option<&str>, hint: Option<&str>) -> Option<St
 
 /// 解析 `strata update --check --output json` 的输出（含 `shape_engines[]`）。
 pub(super) fn parse_strata_feed_check(out: &str) -> Option<StrataLatest> {
-    if !out.contains("\"schema_version\"") || !out.contains("\"offered\"") {
+    if !out.contains("\"schema_version\"")
+        || (!out.contains("\"offered\"") && !out.contains("\"shape_engines\""))
+    {
         return None;
     }
     let val = parse_json_value(out.trim_start_matches('\u{FEFF}'));
@@ -204,7 +206,25 @@ pub(super) fn parse_strata_feed_check(out: &str) -> Option<StrataLatest> {
                             let shape = s_opt(item.get("shape"));
                             let component = s_opt(item.get("component"));
                             let offered = s_opt(item.get("offered"));
-                            if (shape.is_empty() && component.is_empty()) || offered.is_empty() {
+                            let status = s_opt(item.get("status"));
+                            let note_raw = s_opt(item.get("note"));
+                            let note = if !note_raw.is_empty() {
+                                note_raw
+                            } else {
+                                item.get("reasons")
+                                    .and_then(|r| r.as_array())
+                                    .and_then(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| x.as_str())
+                                            .map(str::trim)
+                                            .find(|s| !s.is_empty())
+                                    })
+                                    .unwrap_or("")
+                                    .to_string()
+                            };
+                            if (shape.is_empty() && component.is_empty())
+                                || (offered.is_empty() && status.is_empty() && note.is_empty())
+                            {
                                 return None;
                             }
                             let title = s_opt(item.get("title"));
@@ -215,6 +235,8 @@ pub(super) fn parse_strata_feed_check(out: &str) -> Option<StrataLatest> {
                                 component,
                                 installed,
                                 offered,
+                                status,
+                                note,
                             })
                         })
                         .collect::<Vec<_>>()
@@ -519,13 +541,21 @@ pub(super) fn parse_json_value(json: &str) -> Option<serde_json::Value> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
         return Some(v);
     }
-    let a = json.find('{')?;
     let b = json.rfind('}')?;
-    if a < b {
-        serde_json::from_str::<serde_json::Value>(&json[a..=b]).ok()
-    } else {
-        None
+    let mut start = 0usize;
+    let mut attempts = 0usize;
+    while attempts < 32 {
+        let Some(rel) = json[start..b].find('{') else {
+            break;
+        };
+        let a = start + rel;
+        attempts += 1;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json[a..=b]) {
+            return Some(v);
+        }
+        start = a + 1;
     }
+    None
 }
 
 pub(super) fn find_json_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {

@@ -544,7 +544,7 @@ impl App {
                             {
                                 ui.colored_label(
                                     theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
-                                    i18n::t("需为正整数或如 32k"),
+                                    i18n::t("需为非负整数（0=关）或如 32k"),
                                 );
                             }
                         });
@@ -852,7 +852,7 @@ impl App {
                     .map(|p| p.kv_resident.clone())
                     .unwrap_or_default();
                 strata_pending_msg = Some((
-                    i18n::t("流式 KV 常驻需为正整数或如 32k，留空为关闭").to_string(),
+                    i18n::t("流式 KV 常驻需为非负整数（0=关闭自动常驻）或如 32k，留空为默认").to_string(),
                     true,
                 ));
             }
@@ -929,7 +929,7 @@ impl App {
                     if fresh != content {
                         match s.write_content(&fresh) {
                             Ok(_) => {
-                                if idle_ok && rk_ok {
+                                if kvr_ok && idle_ok && rk_ok {
                                     self.strata_params = Some(p_snapshot.clone());
                                 }
                                 self.strata_params_saved = Some(to_save);
@@ -943,14 +943,14 @@ impl App {
                             }
                         }
                     } else {
-                        if idle_ok && rk_ok {
+                        if kvr_ok && idle_ok && rk_ok {
                             self.strata_params = Some(p_snapshot.clone());
                         }
                         self.strata_params_saved = Some(to_save);
                         self.clear_tune_autosave_retry();
                     }
                 } else {
-                    if idle_ok && rk_ok {
+                    if kvr_ok && idle_ok && rk_ok {
                         self.strata_params = Some(p_snapshot.clone());
                     }
                     self.strata_params_saved = Some(to_save);

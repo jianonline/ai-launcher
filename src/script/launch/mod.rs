@@ -15,6 +15,8 @@ pub use direct::{
     start_strata_direct_with_override, strata_config_matches_model_path, strata_model_preset,
 };
 pub use export::export_model_to_script;
+#[cfg(test)]
+pub(crate) use export::export_model_to_script_with_strata_entry;
 pub use script_run::{
     cleanup_stale_lan_copies, format_script_launch_command, start_script, start_script_keeping,
 };

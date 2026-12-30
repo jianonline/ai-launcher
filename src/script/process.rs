@@ -483,20 +483,41 @@ pub fn kill_pid_tree(pid: u32) -> Result<(), String> {
     }
 }
 
-/// 停止由本启动器记录的某个条目（脚本或模型库直启）对应的进程树，并清理其 PID 记录。
-/// 返回是否真的执行了 kill（PID 复用 / 进程已退出时不杀，只清记录）。
-pub fn kill_launch_pid(key: &str) -> bool {
+/// 尝试停止由本启动器记录的某个条目进程树；仅在成功停止或进程已不在时移除 PID 记录。
+pub fn try_kill_launch_pid(key: &str) -> (bool, Option<String>) {
     let rec = launch_pids()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
-    if rec.is_some() {
-        save_launch_pids();
-    }
+        .get(key)
+        .cloned();
     match rec {
-        Some(p) if launch_pid_still_ours(&p) => kill_pid_tree(p.pid).is_ok(),
-        _ => false,
+        Some(p) if launch_pid_still_ours(&p) => match kill_pid_tree(p.pid) {
+            Ok(()) => {
+                launch_pids()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
+                save_launch_pids();
+                (true, None)
+            }
+            Err(e) => (false, Some(e)),
+        },
+        Some(_) => {
+            launch_pids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(key);
+            save_launch_pids();
+            (false, None)
+        }
+        None => (false, None),
     }
+}
+
+/// 停止由本启动器记录的某个条目（脚本或模型库直启）对应的进程树，并清理其 PID 记录。
+/// 返回是否真的执行了 kill（PID 复用 / 进程已退出时不杀，只清记录）。
+pub fn kill_launch_pid(key: &str) -> bool {
+    try_kill_launch_pid(key).0
 }
 
 /// 若该条目记录了监听端口，顺带收掉仍占着该端口的子服务进程（解决 Strata cmd 退出后子服务残留）。

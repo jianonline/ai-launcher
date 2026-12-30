@@ -203,11 +203,8 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
         }
     };
     let model_stem = model_file_stem(&model.path);
-    let mut killed = kill_launch_pid(&mkey);
-    clear_launch_mark(&mkey);
-    clear_port_override(&mkey);
+    let (mut killed, mut kill_err) = try_kill_launch_pid(&mkey);
     let mut foreign_on_port = false;
-    let mut kill_err: Option<String> = None;
     if let Some((pid, pname)) = port_proc(&port) {
         if pid != std::process::id() {
             let snap = crate::system::all_processes();
@@ -280,6 +277,8 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
         }
     }
     if killed || (!foreign_on_port && kill_err.is_none()) {
+        clear_launch_mark(&mkey);
+        clear_port_override(&mkey);
         metrics::set_port_api_key(&port, "");
     }
     invalidate_port_cache();
@@ -415,12 +414,11 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
 
     #[cfg(not(target_os = "windows"))]
     {
-        let mut killed = kill_launch_pid(&skey);
+        let (mut killed, mut kill_err) = try_kill_launch_pid(&skey);
         // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
         // 所以先按「实际监听的端口」把进程收掉；同时强校验为合法非零 u16，避免异常 @port 注入 pkill 正则。
         let port = valid_stop_port(&port_override_for(&skey).unwrap_or_else(|| s.port.clone()));
         let mut foreign_on_port = false;
-        let mut kill_err: Option<String> = None;
         if !port.is_empty() {
             if let Some((p, pname)) = port_proc(&port) {
                 if p != std::process::id() {
@@ -493,8 +491,10 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                 }
             }
         }
-        clear_port_override(&skey);
-        clear_launch_pid(&skey);
+        if kill_err.is_none() {
+            clear_port_override(&skey);
+            clear_launch_pid(&skey);
+        }
         if killed || (!foreign_on_port && kill_err.is_none()) {
             metrics::set_port_api_key(&port, "");
         }

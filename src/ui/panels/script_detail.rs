@@ -37,7 +37,20 @@ impl App {
         });
         let subtitle = if s.kind == ScriptKind::Strata {
             if let Some(ref si) = s.strata_series {
-                format!("Strata · {} ({})", si.series, si.component)
+                let has_standalone_q4 = self
+                    .strata_engines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(script::engine_has_standalone_q4_lite));
+                let comp_disp = if si.component.eq_ignore_ascii_case("strata-q4-lite")
+                    && !has_standalone_q4
+                {
+                    "strata"
+                } else {
+                    si.component.as_str()
+                };
+                format!("Strata · {} ({})", si.series, comp_disp)
             } else {
                 s.kind.label().to_string()
             }

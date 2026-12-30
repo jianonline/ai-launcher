@@ -1074,6 +1074,9 @@ pub(super) fn collect_shared_companions(
             if let Some(ref p) = c.ngram {
                 record("N-gram", p, &m.name);
             }
+            if let Some(ref p) = c.engram {
+                record("Engram", p, &m.name);
+            }
             if let Some(ref p) = c.tokenizer {
                 record("Tokenizer", p, &m.name);
             }
