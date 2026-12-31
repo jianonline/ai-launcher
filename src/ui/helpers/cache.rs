@@ -100,26 +100,27 @@ fn file_exists_cache_cell(
 
 pub(crate) fn file_exists_cached(path: &str) -> bool {
     use std::time::{Duration, Instant};
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return false;
     }
+    let key = script::norm_path_cmp(raw);
     let cell = file_exists_cache_cell();
     let now = Instant::now();
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, exists)) = g.get(key) {
+        if let Some((at, exists)) = g.get(&key) {
             if now.duration_since(*at) < Duration::from_secs(4) {
                 return *exists;
             }
         }
     }
-    let exists = std::path::Path::new(key).is_file();
+    let exists = std::path::Path::new(raw).is_file();
     let ts = Instant::now();
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
         evict_if_over_cap(&mut g, 512, |(at, _)| ts.duration_since(*at) < Duration::from_secs(4));
-        g.insert(key.to_string(), (ts, exists));
+        g.insert(key, (ts, exists));
     }
     exists
 }
@@ -141,24 +142,25 @@ fn file_size_cache_cell(
 }
 
 pub(crate) fn invalidate_file_exists_cache(path: &str) {
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return;
     }
+    let key = script::norm_path_cmp(raw);
     FILE_EXISTS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     FILE_SIZE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     file_exists_cache_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+        .remove(&key);
     path_exists_cache_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+        .remove(&key);
     file_size_cache_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+        .remove(&key);
 }
 
 static FILE_EXISTS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -171,10 +173,11 @@ pub(crate) fn file_exists_async_cached(ctx: &egui::Context, path: &str) -> bool 
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return false;
     }
+    let key = script::norm_path_cmp(raw);
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let cell = file_exists_cache_cell();
     let now = Instant::now();
@@ -182,7 +185,7 @@ pub(crate) fn file_exists_async_cached(ctx: &egui::Context, path: &str) -> bool 
     let mut stale = true;
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, exists)) = g.get(key) {
+        if let Some((at, exists)) = g.get(&key) {
             cached = *exists;
             if now.duration_since(*at) < Duration::from_secs(30) {
                 stale = false;
@@ -194,15 +197,16 @@ pub(crate) fn file_exists_async_cached(ctx: &egui::Context, path: &str) -> bool 
         let start = flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string());
+            .insert(key.clone());
         if start {
             let gen = FILE_EXISTS_GEN.load(Ordering::Acquire);
-            let p_owned = key.to_string();
+            let p_owned = raw.to_string();
+            let k_owned = key;
             let ctx2 = ctx.clone();
             enqueue_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
-                    key: Some(p_owned.clone()),
+                    key: Some(k_owned.clone()),
                 };
                 let exists = std::path::Path::new(&p_owned).is_file();
                 let ts = Instant::now();
@@ -212,7 +216,7 @@ pub(crate) fn file_exists_async_cached(ctx: &egui::Context, path: &str) -> bool 
                         .unwrap_or_else(|e| e.into_inner());
                     if FILE_EXISTS_GEN.load(Ordering::Acquire) == gen {
                         evict_if_over_cap(&mut g, 512, |(at, _)| ts.duration_since(*at) < Duration::from_secs(120));
-                        g.insert(p_owned.clone(), (ts, exists));
+                        g.insert(k_owned, (ts, exists));
                     }
                 }
                 notify_cache_repaint(&ctx2);
@@ -228,10 +232,11 @@ pub(crate) fn file_size_async_cached(ctx: &egui::Context, path: &str) -> u64 {
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return 0;
     }
+    let key = script::norm_path_cmp(raw);
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let cell = file_size_cache_cell();
     let now = Instant::now();
@@ -239,7 +244,7 @@ pub(crate) fn file_size_async_cached(ctx: &egui::Context, path: &str) -> u64 {
     let mut stale = true;
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&(at, sz)) = g.get(key) {
+        if let Some(&(at, sz)) = g.get(&key) {
             cached = sz;
             if now.duration_since(at) < Duration::from_secs(60) {
                 stale = false;
@@ -251,15 +256,16 @@ pub(crate) fn file_size_async_cached(ctx: &egui::Context, path: &str) -> u64 {
         let start = flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string());
+            .insert(key.clone());
         if start {
             let gen = FILE_SIZE_GEN.load(Ordering::Acquire);
-            let p_owned = key.to_string();
+            let p_owned = raw.to_string();
+            let k_owned = key;
             let ctx2 = ctx.clone();
             enqueue_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
-                    key: Some(p_owned.clone()),
+                    key: Some(k_owned.clone()),
                 };
                 let sz = match std::fs::metadata(&p_owned) {
                     Ok(m) if m.is_file() => m.len(),
@@ -282,7 +288,7 @@ pub(crate) fn file_size_async_cached(ctx: &egui::Context, path: &str) -> u64 {
                         .unwrap_or_else(|e| e.into_inner());
                     if FILE_SIZE_GEN.load(Ordering::Acquire) == gen {
                         evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(120));
-                        g.insert(p_owned.clone(), (ts, sz));
+                        g.insert(k_owned, (ts, sz));
                     }
                 }
                 notify_cache_repaint(&ctx2);
@@ -319,26 +325,27 @@ pub(crate) fn llama_dir_resolved_cached(configured: &str) -> String {
 /// 带 4 秒 TTL 的路径存在性检查缓存（同时兼容文件与目录，如 Strata 0.2.29 的 `mtp-rt-blk40/` 与 `tokenizer/` 目录）。
 pub(crate) fn path_exists_cached(path: &str) -> bool {
     use std::time::{Duration, Instant};
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return false;
     }
+    let key = script::norm_path_cmp(raw);
     let cell = path_exists_cache_cell();
     let now = Instant::now();
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, exists)) = g.get(key) {
+        if let Some((at, exists)) = g.get(&key) {
             if now.duration_since(*at) < Duration::from_secs(4) {
                 return *exists;
             }
         }
     }
-    let exists = std::path::Path::new(key).exists();
+    let exists = std::path::Path::new(raw).exists();
     let ts = Instant::now();
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
         evict_if_over_cap(&mut g, 512, |(at, _)| ts.duration_since(*at) < Duration::from_secs(4));
-        g.insert(key.to_string(), (ts, exists));
+        g.insert(key, (ts, exists));
     }
     exists
 }
@@ -361,10 +368,11 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return Some((false, 0));
     }
+    let key = script::norm_path_cmp(raw);
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let cell = model_file_status_cell();
     let now = Instant::now();
@@ -372,7 +380,7 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
     let mut stale = true;
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, exists, sz)) = g.get(key) {
+        if let Some((at, exists, sz)) = g.get(&key) {
             cached = Some((*exists, *sz));
             if now.duration_since(*at) < Duration::from_secs(60) {
                 stale = false;
@@ -384,15 +392,16 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
         let start = flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string());
+            .insert(key.clone());
         if start {
             let gen = MODEL_FILE_STATUS_GEN.load(Ordering::Acquire);
-            let p_owned = key.to_string();
+            let p_owned = raw.to_string();
+            let k_owned = key;
             let ctx2 = ctx.clone();
             enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
-                    key: Some(p_owned.clone()),
+                    key: Some(k_owned.clone()),
                 };
                 let p = std::path::Path::new(&p_owned);
                 let (exists, sz) = match std::fs::metadata(p) {
@@ -409,7 +418,7 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
                         .unwrap_or_else(|e| e.into_inner());
                     if MODEL_FILE_STATUS_GEN.load(Ordering::Acquire) == gen {
                         evict_if_over_cap(&mut g, 512, |(t, _, _)| ts.duration_since(*t) < Duration::from_secs(120));
-                        g.insert(p_owned.clone(), (ts, exists, sz));
+                        g.insert(k_owned, (ts, exists, sz));
                     }
                 }
                 notify_cache_repaint(&ctx2);
@@ -421,25 +430,26 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
 
 pub(crate) fn invalidate_model_file_status_cache(path: &str) {
     use std::sync::atomic::Ordering;
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return;
     }
+    let key = script::norm_path_cmp(raw);
     MODEL_FILE_STATUS_GEN.fetch_add(1, Ordering::AcqRel);
     model_file_status_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+        .remove(&key);
     sibling_mmproj_cache_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+        .remove(&key);
     script::invalidate_companion_dir_snapshot();
     crate::ui::library::invalidate_has_mmproj_cache();
-    invalidate_gguf_meta_cache(key);
-    invalidate_model_companions_cache(key);
-    invalidate_resolved_shards_cache(key);
-    invalidate_file_exists_cache(key);
+    invalidate_gguf_meta_cache(raw);
+    invalidate_model_companions_cache(raw);
+    invalidate_resolved_shards_cache(raw);
+    invalidate_file_exists_cache(raw);
 }
 
 
@@ -447,23 +457,24 @@ pub(crate) fn invalidate_model_file_status_cache(path: &str) {
 #[allow(dead_code)]
 pub(crate) fn file_size_cached(path: &str) -> u64 {
     use std::time::{Duration, Instant};
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return 0;
     }
+    let key = script::norm_path_cmp(raw);
     let cell = file_size_cache_cell();
     let now = Instant::now();
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&(at, sz)) = g.get(key) {
+        if let Some(&(at, sz)) = g.get(&key) {
             if now.duration_since(at) < Duration::from_secs(10) {
                 return sz;
             }
         }
     }
-    let sz = match std::fs::metadata(key) {
+    let sz = match std::fs::metadata(raw) {
         Ok(m) if m.is_file() => m.len(),
-        Ok(m) if m.is_dir() => std::fs::read_dir(key)
+        Ok(m) if m.is_dir() => std::fs::read_dir(raw)
             .ok()
             .map(|rd| {
                 rd.flatten()
@@ -479,7 +490,7 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
         evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
-        g.insert(key.to_string(), (ts, sz));
+        g.insert(key, (ts, sz));
     }
     sz
 }
@@ -500,10 +511,11 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = model_path.trim();
-    if key.is_empty() {
+    let raw = model_path.trim();
+    if raw.is_empty() {
         return Vec::new();
     }
+    let key = script::norm_path_cmp(raw);
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let cell = sibling_mmproj_cache_cell();
     let now = Instant::now();
@@ -511,7 +523,7 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
     let mut stale = true;
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, list)) = g.get(key) {
+        if let Some((at, list)) = g.get(&key) {
             cached = list.clone();
             if now.duration_since(*at) < Duration::from_secs(60) {
                 stale = false;
@@ -523,15 +535,16 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
         let start = flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string());
+            .insert(key.clone());
         if start {
             let gen = MODEL_FILE_STATUS_GEN.load(Ordering::Acquire);
-            let p_owned = key.to_string();
+            let p_owned = raw.to_string();
+            let k_owned = key;
             let ctx2 = ctx.clone();
             enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
-                    key: Some(p_owned.clone()),
+                    key: Some(k_owned.clone()),
                 };
                 let list = script::find_all_mmproj_in_dirs(&p_owned, &script::global_model_dirs());
                 let ts = Instant::now();
@@ -539,7 +552,7 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
                     let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
                     if MODEL_FILE_STATUS_GEN.load(Ordering::Acquire) == gen {
                         evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(120));
-                        g.insert(p_owned.clone(), (ts, list));
+                        g.insert(k_owned, (ts, list));
                     }
                 }
                 notify_cache_repaint(&ctx2);
@@ -562,15 +575,16 @@ fn gguf_meta_cache_cell() -> &'static std::sync::Mutex<GgufMetaCacheMap> {
 
 pub(crate) fn invalidate_gguf_meta_cache(path: &str) {
     use std::sync::atomic::Ordering;
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return;
     }
+    let key = script::norm_path_cmp(raw);
     GGUF_META_GEN.fetch_add(1, Ordering::AcqRel);
     gguf_meta_cache_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+        .remove(&key);
 }
 
 /// 异步后台缓存 GGUF 头部元数据（30 秒 TTL），避免详情页每帧同步解析文件头。
@@ -579,10 +593,11 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = path.trim();
-    if key.is_empty() || script::is_strata_file(key) {
+    let raw = path.trim();
+    if raw.is_empty() || script::is_strata_file(raw) {
         return None;
     }
+    let key = script::norm_path_cmp(raw);
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let cell = gguf_meta_cache_cell();
     let now = Instant::now();
@@ -590,7 +605,7 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
     let mut stale = true;
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, meta)) = g.get(key) {
+        if let Some((at, meta)) = g.get(&key) {
             cached = meta.clone();
             if now.duration_since(*at) < Duration::from_secs(120) {
                 stale = false;
@@ -602,15 +617,16 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
         let start = flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string());
+            .insert(key.clone());
         if start {
             let gen = GGUF_META_GEN.load(Ordering::Acquire);
-            let p_owned = key.to_string();
+            let p_owned = raw.to_string();
+            let k_owned = key;
             let ctx2 = ctx.clone();
             enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
-                    key: Some(p_owned.clone()),
+                    key: Some(k_owned.clone()),
                 };
                 let meta = script::read_gguf_meta(&p_owned);
                 let ts = Instant::now();
@@ -618,7 +634,7 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
                     let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
                     if GGUF_META_GEN.load(Ordering::Acquire) == gen {
                         evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(240));
-                        g.insert(p_owned.clone(), (ts, meta));
+                        g.insert(k_owned, (ts, meta));
                     }
                 }
                 notify_cache_repaint(&ctx2);
@@ -641,15 +657,16 @@ fn model_companions_cache_cell() -> &'static std::sync::Mutex<ModelCompanionsCac
 
 pub(crate) fn invalidate_model_companions_cache(path: &str) {
     use std::sync::atomic::Ordering;
-    let key = path.trim();
-    if key.is_empty() {
+    let raw = path.trim();
+    if raw.is_empty() {
         return;
     }
+    let key = script::norm_path_cmp(raw);
     MODEL_COMPANIONS_GEN.fetch_add(1, Ordering::AcqRel);
     model_companions_cache_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+        .remove(&key);
 }
 
 /// 异步后台缓存同目录 Qwen4 / Strata 伴随组件（PLE、MTP、N-gram、Tokenizer，10 秒 TTL）。
@@ -658,10 +675,11 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
     use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    let key = model_path.trim();
-    if key.is_empty() {
+    let raw = model_path.trim();
+    if raw.is_empty() {
         return script::ModelCompanions::default();
     }
+    let key = script::norm_path_cmp(raw);
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let cell = model_companions_cache_cell();
     let now = Instant::now();
@@ -669,7 +687,7 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
     let mut stale = true;
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, comp)) = g.get(key) {
+        if let Some((at, comp)) = g.get(&key) {
             cached = comp.clone();
             if now.duration_since(*at) < Duration::from_secs(60) {
                 stale = false;
@@ -681,15 +699,16 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
         let start = flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string());
+            .insert(key.clone());
         if start {
             let gen = MODEL_COMPANIONS_GEN.load(Ordering::Acquire);
-            let p_owned = key.to_string();
+            let p_owned = raw.to_string();
+            let k_owned = key;
             let ctx2 = ctx.clone();
             enqueue_heavy_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
-                    key: Some(p_owned.clone()),
+                    key: Some(k_owned.clone()),
                 };
                 let comp = script::find_model_companions_in_dirs(&p_owned, &script::global_model_dirs());
                 let ts = Instant::now();
@@ -699,7 +718,7 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
                         .unwrap_or_else(|e| e.into_inner());
                     if MODEL_COMPANIONS_GEN.load(Ordering::Acquire) == gen {
                         evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(120));
-                        g.insert(p_owned.clone(), (ts, comp));
+                        g.insert(k_owned, (ts, comp));
                     }
                 }
                 notify_cache_repaint(&ctx2);
@@ -726,19 +745,24 @@ fn resolved_shards_cache_key(
     overrides: &std::collections::BTreeMap<u32, String>,
     legacy_shard: &str,
 ) -> String {
-    let mut k = format!("{}|{}|", path.trim(), legacy_shard.trim());
+    let mut k = format!(
+        "{}|{}|",
+        script::norm_path_cmp(path),
+        script::norm_path_cmp(legacy_shard)
+    );
     for (idx, val) in overrides {
-        k.push_str(&format!("{}={};", idx, val.trim()));
+        k.push_str(&format!("{}={};", idx, script::norm_path_cmp(val)));
     }
     k
 }
 
 pub(crate) fn invalidate_resolved_shards_cache(path: &str) {
     use std::sync::atomic::Ordering;
-    let prefix = format!("{}|", path.trim());
-    if prefix == "|" {
+    let raw = path.trim();
+    if raw.is_empty() {
         return;
     }
+    let prefix = format!("{}|", script::norm_path_cmp(raw));
     RESOLVED_SHARDS_GEN.fetch_add(1, Ordering::AcqRel);
     resolved_shards_cache_cell()
         .lock()
@@ -891,7 +915,11 @@ pub(crate) fn matched_strata_cfg_cached(
     if mp.is_empty() {
         return None;
     }
-    let key = format!("{}|{}", mp, strata_bin.trim());
+    let key = format!(
+        "{}|{}",
+        crate::script::norm_path_cmp(mp),
+        crate::script::norm_path_cmp(strata_bin.trim())
+    );
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let cell = matched_strata_cfg_cell();
     let now = Instant::now();
@@ -970,6 +998,16 @@ fn strata_cfg_shape_cell() -> &'static std::sync::Mutex<StrataCfgShapeMap> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+type StrataCfgEffortShapeMap =
+    std::collections::HashMap<String, (std::time::Instant, Option<String>)>;
+
+fn strata_cfg_effort_shape_cell() -> &'static std::sync::Mutex<StrataCfgEffortShapeMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<StrataCfgEffortShapeMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) fn invalidate_strata_cfg_companions_cache(cfg_path: &std::path::Path) {
     use std::sync::atomic::Ordering;
     let key = crate::script::norm_path_cmp(&cfg_path.display().to_string());
@@ -986,6 +1024,73 @@ pub(crate) fn invalidate_strata_cfg_companions_cache(cfg_path: &std::path::Path)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
+    strata_cfg_effort_shape_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+/// 异步后台缓存 Strata JSON 可确认的 effort 家族（`Some("")` 表示已确认为主引擎 Qwen，`None` 表示加载中或未知），避免调参页每帧读盘。
+pub(crate) fn strata_cfg_effort_shape_cached(
+    ctx: &egui::Context,
+    cfg_path: &std::path::Path,
+) -> Option<String> {
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = crate::script::norm_path_cmp(&cfg_path.display().to_string());
+    if key.is_empty() {
+        return None;
+    }
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = strata_cfg_effort_shape_cell();
+    let now = Instant::now();
+    let mut cached: Option<String> = None;
+    let mut stale = true;
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, val)) = g.get(&key) {
+            cached = val.clone();
+            if now.duration_since(*at) < Duration::from_secs(30) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if start {
+            let gen = STRATA_CFG_COMPANIONS_GEN.load(Ordering::Acquire);
+            let p_owned = cfg_path.to_path_buf();
+            let k_owned = key;
+            let ctx2 = ctx.clone();
+            enqueue_heavy_cache_job(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(k_owned.clone()),
+                };
+                let val = script::identify_strata_config(&p_owned)
+                    .filter(|si| si.cli_family.is_some())
+                    .map(|si| si.shape);
+                let ts = Instant::now();
+                {
+                    let mut g = strata_cfg_effort_shape_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if STRATA_CFG_COMPANIONS_GEN.load(Ordering::Acquire) == gen {
+                        evict_if_over_cap(&mut g, 128, |(t, _)| ts.duration_since(*t) < Duration::from_secs(120));
+                        g.insert(k_owned, (ts, val));
+                    }
+                }
+                notify_cache_repaint(&ctx2);
+            });
+        }
+    }
+    cached
 }
 
 /// 异步后台缓存 Strata JSON 识别出的 shape 代号（30 秒 TTL），避免调参页每帧同步读盘解析 JSON。
@@ -1299,7 +1404,7 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
     None
 }
 
-type ScriptHealthKey = (std::path::PathBuf, script::ScriptKind);
+type ScriptHealthKey = (String, script::ScriptKind);
 type ScriptHealthMap =
     std::collections::HashMap<ScriptHealthKey, (std::time::Instant, Option<String>)>;
 
@@ -1314,11 +1419,12 @@ fn script_health_cache_cell() -> &'static std::sync::Mutex<ScriptHealthMap> {
 
 pub(crate) fn invalidate_script_health_cache(path: &std::path::Path) {
     use std::sync::atomic::Ordering;
+    let norm = crate::script::norm_path_cmp(&path.display().to_string());
     SCRIPT_HEALTH_GEN.fetch_add(1, Ordering::AcqRel);
     script_health_cache_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|(p, _), _| p != path);
+        .retain(|(p, _), _| p != &norm);
 }
 
 /// 异步后台缓存脚本健康状态（10 秒 TTL），避免侧边栏与详情页每帧同步读盘。
@@ -1333,7 +1439,7 @@ pub(crate) fn script_health_cached(
     use std::time::{Duration, Instant};
     static IN_FLIGHT: OnceLock<Mutex<HashSet<ScriptHealthKey>>> = OnceLock::new();
     let cell = script_health_cache_cell();
-    let key = (path.to_path_buf(), kind);
+    let key = (crate::script::norm_path_cmp(&path.display().to_string()), kind);
     let now = Instant::now();
     let mut cached: Option<String> = None;
     let mut stale = true;
@@ -1354,6 +1460,7 @@ pub(crate) fn script_health_cached(
             .insert(key.clone());
         if start {
             let gen = SCRIPT_HEALTH_GEN.load(Ordering::Acquire);
+            let raw_path = path.to_path_buf();
             let key_bg = key;
             let ctx2 = ctx.clone();
             enqueue_heavy_cache_job(move || {
@@ -1361,7 +1468,7 @@ pub(crate) fn script_health_cached(
                     set: flight,
                     key: Some(key_bg.clone()),
                 };
-                let res = check_script_health(&key_bg.0, key_bg.1);
+                let res = check_script_health(&raw_path, key_bg.1);
                 let ts = Instant::now();
                 {
                     let mut g = script_health_cache_cell()
@@ -1390,7 +1497,7 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
     if p_trimmed.is_empty() {
         return None;
     }
-    let key = (p_trimmed.to_string(), max_lines);
+    let key = (crate::script::norm_path_cmp(p_trimmed), max_lines);
     static CACHE: OnceLock<Mutex<InnerLogTailMap>> = OnceLock::new();
     static IN_FLIGHT: OnceLock<Mutex<HashSet<(String, usize)>>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1413,7 +1520,7 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone());
         if start {
-            let p_owned = key.0.clone();
+            let p_owned = p_trimmed.to_string();
             let key_bg = key;
             let ctx2 = ctx.clone();
             enqueue_cache_job(move || {

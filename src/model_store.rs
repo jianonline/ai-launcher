@@ -371,11 +371,56 @@ fn normalize_ctx_for_strata(raw: &str) -> String {
     }
 }
 
+/// 默认空 KV 时的显存估算类型：NemoChonk 默认 `bf16`，其余 Strata 引擎默认 `int8`。
+pub(crate) fn strata_default_kv_tag(m: &LlamaModel) -> &'static str {
+    if crate::script::identify_strata_model(m)
+        .is_some_and(|si| si.shape == "nemochonk")
+    {
+        "bf16"
+    } else {
+        "int8"
+    }
+}
+
+/// 判断 Strata 模型是否支持 `--kv-offload`（`.strata` 专属包及 Qwen4/NemoChonk/Glimmer/DSV41/Hy4/Ling32 均不支持）。
+pub(crate) fn strata_supports_kv_offload(m: &LlamaModel) -> bool {
+    if crate::script::is_strata_file(&m.path) {
+        return false;
+    }
+    if let Some(si) = crate::script::identify_strata_model(m) {
+        if matches!(
+            si.shape.as_str(),
+            "q4_lite" | "nemochonk" | "glimmer" | "dsv41" | "hy4" | "ling32"
+        ) {
+            return false;
+        }
+    }
+    let arch = m.arch.trim().to_ascii_lowercase();
+    let name = m.name.trim().to_ascii_lowercase();
+    let path = m.path.trim().to_ascii_lowercase();
+    let any_has = |k: &str| arch.contains(k) || name.contains(k) || path.contains(k);
+    !(any_has("qwen4")
+        || any_has("q4_lite")
+        || any_has("q4-lite")
+        || any_has("nemochonk")
+        || any_has("nemo-chonk")
+        || any_has("glimmer")
+        || any_has("dsv41")
+        || any_has("deepseek41")
+        || any_has("deepseek-v4.1")
+        || any_has("deepseek_v4_1")
+        || any_has("hy4")
+        || any_has("hy_v4_flash")
+        || any_has("ling32")
+        || any_has("ling-3.2")
+        || any_has("ling_3.2"))
+}
+
 impl LlamaModel {
     fn sync_shared_params_to_other(
         active_is_strata: bool,
         is_strata_file: bool,
-        shape: &str,
+        shape: Option<&str>,
         prev: &ModelParams,
         curr: &ModelParams,
         other: &mut ModelParams,
@@ -448,8 +493,15 @@ impl LlamaModel {
                 ) {
                     other.reasoning_effort = e;
                 }
-            } else if let Some(norm) = normalize_effort_for_strata_shape(&e, shape) {
-                other.reasoning_effort = norm;
+            } else if let Some(s) = shape {
+                if let Some(norm) = normalize_effort_for_strata_shape(&e, s) {
+                    other.reasoning_effort = norm;
+                }
+            } else {
+                let u = crate::script::normalize_strata_effort_union(&e);
+                if !u.is_empty() || e.is_empty() {
+                    other.reasoning_effort = u;
+                }
             }
         }
         if !is_strata_file {
@@ -505,9 +557,7 @@ impl LlamaModel {
             params: self.params.clone(),
             bench: prev_bench,
         };
-        let shape = crate::script::identify_strata_model(self)
-            .map(|si| si.shape)
-            .unwrap_or_default();
+        let shape = known_strata_shape(self);
         if is_strata {
             self.strata_profile = Some(profile);
             if let (Some(prev), Some(other)) = (prev_params.as_ref(), self.llama_profile.as_mut()) {
@@ -515,7 +565,7 @@ impl LlamaModel {
                     Self::sync_shared_params_to_other(
                         true,
                         is_s_file,
-                        &shape,
+                        shape.as_deref(),
                         prev,
                         &self.params,
                         &mut other.params,
@@ -530,7 +580,7 @@ impl LlamaModel {
                     Self::sync_shared_params_to_other(
                         false,
                         is_s_file,
-                        &shape,
+                        shape.as_deref(),
                         prev,
                         &self.params,
                         &mut other.params,
@@ -717,12 +767,16 @@ impl LlamaModel {
             }
         }
         if np.reasoning_effort.trim().is_empty() {
-            let shape = crate::script::identify_strata_model(self)
-                .map(|si| si.shape)
-                .unwrap_or_default();
-            if let Some(norm) = normalize_effort_for_strata_shape(&old.reasoning_effort, &shape) {
-                if !norm.is_empty() {
-                    np.reasoning_effort = norm;
+            let norm = match known_strata_shape(self) {
+                Some(shape) => normalize_effort_for_strata_shape(&old.reasoning_effort, &shape),
+                None => {
+                    let u = crate::script::normalize_strata_effort_union(&old.reasoning_effort);
+                    (!u.is_empty()).then_some(u)
+                }
+            };
+            if let Some(val) = norm {
+                if !val.is_empty() {
+                    np.reasoning_effort = val;
                 }
             }
         }

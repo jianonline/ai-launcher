@@ -424,7 +424,10 @@ impl App {
                                     self.chat_ui.draft_model_key = Some(new_key.clone());
                                 }
                                 if self.chat_ui.last_auto_model_key.as_deref() == Some(old_key.as_str()) {
-                                    self.chat_ui.last_auto_model_key = Some(new_key);
+                                    self.chat_ui.last_auto_model_key = Some(new_key.clone());
+                                }
+                                if self.chat_ui.synced_model_key.as_deref() == Some(old_key.as_str()) {
+                                    self.chat_ui.synced_model_key = Some(new_key);
                                 }
                                 let strata_is_old = self
                                     .strata_cache

@@ -117,14 +117,16 @@ impl App {
                         trimmed.ngram = trimmed.ngram.trim().to_string();
                         trimmed.api_key = trimmed.api_key.trim().to_string();
                         trimmed.reasoning = trimmed.reasoning.trim().to_ascii_lowercase();
-                        let eff_shape = script::identify_strata_model(m)
-                            .map(|si| si.shape)
-                            .unwrap_or_default();
-                        trimmed.reasoning_effort = model_store::normalize_effort_for_strata_shape(
-                            &trimmed.reasoning_effort,
-                            &eff_shape,
-                        )
-                        .unwrap_or_default();
+                        let cfg_eff_shape = strata_cfg_effort_shape_cached(ui.ctx(), cfg_path)
+                            .or_else(|| model_store::known_strata_shape(m));
+                        trimmed.reasoning_effort = match cfg_eff_shape {
+                            Some(eff_shape) => model_store::normalize_effort_for_strata_shape(
+                                &trimmed.reasoning_effort,
+                                &eff_shape,
+                            )
+                            .unwrap_or_default(),
+                            None => script::normalize_strata_effort_union(&trimmed.reasoning_effort),
+                        };
                         let mtp_v = trimmed.mtp.trim().to_ascii_lowercase();
                         trimmed.mtp = if matches!(mtp_v.as_str(), "on" | "off" | "auto") {
                             mtp_v
@@ -133,8 +135,9 @@ impl App {
                         };
                         trimmed.qwen4_route.clear();
                         let ctx_ok = trimmed.ctx.is_empty()
-                            || script::ctx_label_tokens(&trimmed.ctx).is_some()
-                            || trimmed.ctx.parse::<u64>().is_ok_and(|n| n > 0);
+                            || script::ctx_label_tokens(&trimmed.ctx)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .is_some_and(|n| n > 0);
                         let par_ok = trimmed.parallel.is_empty()
                             || trimmed
                                 .parallel
@@ -169,14 +172,18 @@ impl App {
                                     invalidate_strata_cfg_companions_cache(cfg_path);
                                     invalidate_matched_strata_cfg_cache();
                                     if self.strata_cfg_path.as_deref() == Some(cfg_path.as_path()) {
-                                        self.strata_extra_cfg =
-                                            script::load_strata_extra_from_config(cfg_path)
-                                                .unwrap_or_default();
-                                        self.strata_extra_saved = self.strata_extra_cfg.clone();
-                                        self.strata_vision_cfg =
-                                            script::load_strata_vision_from_config(cfg_path)
-                                                .unwrap_or_default();
-                                        self.strata_vision_saved = self.strata_vision_cfg.clone();
+                                        if self.strata_extra_cfg == self.strata_extra_saved {
+                                            if let Some(ex) = script::load_strata_extra_from_config(cfg_path) {
+                                                self.strata_extra_cfg = ex.clone();
+                                                self.strata_extra_saved = ex;
+                                            }
+                                        }
+                                        if self.strata_vision_cfg == self.strata_vision_saved {
+                                            if let Some(vis) = script::load_strata_vision_from_config(cfg_path) {
+                                                self.strata_vision_cfg = vis.clone();
+                                                self.strata_vision_saved = vis;
+                                            }
+                                        }
                                     }
                                     let note = if ignored.is_empty() {
                                         String::new()
@@ -417,7 +424,7 @@ impl App {
                             .unwrap_or(1)
                             .max(1);
                         let kv_eff = if self.m_edit.kv.trim().is_empty() {
-                            "int8"
+                            model_store::strata_default_kv_tag(m)
                         } else {
                             self.m_edit.kv.trim()
                         };
@@ -553,7 +560,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(i18n::t(
-                                "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8，NemoChonk 默认 bf16）；fp16/bf16 精度更高但 KV 占更多显存",
+                                "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8，NemoChonk 默认 bf16，0.2.47+ 亦支持 q8_0/q4_0/fp8）；fp16/bf16 精度更高但 KV 占更多显存",
                             ))
                             .weak()
                             .size(11.0),
@@ -615,7 +622,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(i18n::t(
-                                "Strata 0.2.37+ 默认：显存 < 23 GB 的独显（如 8~16 GB）Qwen4 Vision 走 CPU 省约 1.5 GiB 显存；>= 23 GB 或统一内存走 GPU",
+                                "Strata 0.2.47+ 活跃系列全 GPU 弹性视觉（CUDA / HIP / SYCL / Metal，空闲 0 MiB 显存、编码后即释放、OOM 自动回退 CPU）；Qwen3.8-Flash-Next 仍沿用 <23 GB / Intel 走 CPU 规则",
                             ))
                             .weak()
                             .size(11.0),
@@ -942,10 +949,12 @@ impl App {
                             },
                         );
 
-                        let eff_shape = script::identify_strata_model(m)
-                            .map(|si| si.shape)
-                            .unwrap_or_default();
-                        let eff_tip = model_store::strata_effort_tooltip(&eff_shape);
+                        let cfg_eff_shape = matched_cfg
+                            .as_deref()
+                            .and_then(|p| strata_cfg_effort_shape_cached(ui.ctx(), p))
+                            .or_else(|| model_store::known_strata_shape(m));
+                        let eff_shape = cfg_eff_shape.as_deref().unwrap_or("");
+                        let eff_tip = model_store::strata_effort_tooltip(eff_shape);
                         tune_row(
                             ui,
                             lw,
@@ -953,12 +962,17 @@ impl App {
                             i18n::t(eff_tip),
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    let cur_ef = model_store::normalize_effort_for_strata_shape(
-                                        &self.m_edit.reasoning_effort,
-                                        &eff_shape,
-                                    )
-                                    .unwrap_or_default();
-                                    for &(v, l) in model_store::strata_effort_choices(&eff_shape) {
+                                    let cur_ef = match cfg_eff_shape.as_deref() {
+                                        Some(s) => model_store::normalize_effort_for_strata_shape(
+                                            &self.m_edit.reasoning_effort,
+                                            s,
+                                        )
+                                        .unwrap_or_default(),
+                                        None => script::normalize_strata_effort_union(
+                                            &self.m_edit.reasoning_effort,
+                                        ),
+                                    };
+                                    for &(v, l) in model_store::strata_effort_choices(eff_shape) {
                                         let label = if v.is_empty() { i18n::t(l) } else { l };
                                         if theme::pill(ui, label, cur_ef == v).clicked() {
                                             self.m_edit.reasoning_effort = v.to_string();
@@ -1244,14 +1258,18 @@ impl App {
                 candidate.ngram = candidate.ngram.trim().to_string();
                 candidate.api_key = candidate.api_key.trim().to_string();
                 candidate.reasoning = candidate.reasoning.trim().to_string();
-                let eff_shape = script::identify_strata_model(m)
-                    .map(|si| si.shape)
-                    .unwrap_or_default();
-                candidate.reasoning_effort = model_store::normalize_effort_for_strata_shape(
-                    &candidate.reasoning_effort,
-                    &eff_shape,
-                )
-                .unwrap_or_default();
+                let cfg_eff_shape = matched_cfg
+                    .as_deref()
+                    .and_then(|p| strata_cfg_effort_shape_cached(ui.ctx(), p))
+                    .or_else(|| model_store::known_strata_shape(m));
+                candidate.reasoning_effort = match cfg_eff_shape {
+                    Some(eff_shape) => model_store::normalize_effort_for_strata_shape(
+                        &candidate.reasoning_effort,
+                        &eff_shape,
+                    )
+                    .unwrap_or_default(),
+                    None => script::normalize_strata_effort_union(&candidate.reasoning_effort),
+                };
                 let mtp_v = candidate.mtp.trim().to_ascii_lowercase();
                 candidate.mtp = if matches!(mtp_v.as_str(), "on" | "off" | "auto") {
                     mtp_v
@@ -1260,8 +1278,9 @@ impl App {
                 };
                 candidate.qwen4_route.clear();
                 let ctx_ok = candidate.ctx.is_empty()
-                    || script::ctx_label_tokens(&candidate.ctx).is_some()
-                    || candidate.ctx.parse::<u64>().is_ok_and(|n| n > 0);
+                    || script::ctx_label_tokens(&candidate.ctx)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_some_and(|n| n > 0);
                 let par_ok = candidate.parallel.is_empty()
                     || candidate
                         .parallel
@@ -1354,16 +1373,16 @@ impl App {
                                             invalidate_matched_strata_cfg_cache();
                                             if self.strata_cfg_path.as_deref() == Some(cfg_path.as_path()) {
                                                 if self.strata_extra_cfg == self.strata_extra_saved {
-                                                    self.strata_extra_cfg =
-                                                        script::load_strata_extra_from_config(cfg_path)
-                                                            .unwrap_or_default();
-                                                    self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                                    if let Some(ex) = script::load_strata_extra_from_config(cfg_path) {
+                                                        self.strata_extra_cfg = ex.clone();
+                                                        self.strata_extra_saved = ex;
+                                                    }
                                                 }
                                                 if self.strata_vision_cfg == self.strata_vision_saved {
-                                                    self.strata_vision_cfg =
-                                                        script::load_strata_vision_from_config(cfg_path)
-                                                            .unwrap_or_default();
-                                                    self.strata_vision_saved = self.strata_vision_cfg.clone();
+                                                    if let Some(vis) = script::load_strata_vision_from_config(cfg_path) {
+                                                        self.strata_vision_cfg = vis.clone();
+                                                        self.strata_vision_saved = vis;
+                                                    }
                                                 }
                                             }
                                             if !ignored.is_empty() && err_msg.is_none() {

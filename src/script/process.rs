@@ -522,8 +522,28 @@ pub fn kill_launch_pid(key: &str) -> bool {
 }
 
 /// 若该条目记录了监听端口，顺带收掉仍占着该端口的子服务进程（解决 Strata cmd 退出后子服务残留）。
-/// 杀前校验进程指纹（引擎二进制名 / 命令行命中 AI 引擎特征），绝不误杀恰好占用该端口的外部服务。
-fn kill_recorded_port_owner(key: &str) -> bool {
+/// 杀前校验进程指纹；当原记录 PID 已退出/复用（`!pid_was_ours`）时，仅在能提取模型/脚本标识且命令行命中时才动手，绝不误杀外部无关服务。
+fn kill_recorded_port_owner(key: &str, pid_was_ours: bool) -> bool {
+    let expected_stem: Option<String> = if let Some(mname) = key.strip_prefix("m:") {
+        let t = mname.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    } else if !key.starts_with("tune:") {
+        Path::new(key)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if !pid_was_ours
+        && expected_stem
+            .as_deref()
+            .is_none_or(|s| s.chars().count() < 3)
+    {
+        return false;
+    }
     if let Some(port) = port_override_for(key) {
         if let Some((pid, pname)) = port_proc(&port) {
             if pid == std::process::id() {
@@ -531,8 +551,21 @@ fn kill_recorded_port_owner(key: &str) -> bool {
             }
             let snap = crate::system::all_processes();
             let cmdline = super::launch::find_cmdline_for_pid(&snap, pid);
-            if super::launch::is_killable_engine_proc(&pname, &cmdline, None) {
-                return kill_pid_tree(pid).is_ok();
+            if pid_was_ours {
+                // 原记录 PID 已确认属于本启动器，不再拿显示名/脚本名误拦自家改名模型或对话脚本的孤儿进程。
+                if super::launch::is_killable_engine_proc(&pname, &cmdline, None) {
+                    return kill_pid_tree(pid).is_ok();
+                }
+            } else if let Some(stem) = expected_stem.as_deref().filter(|s| s.chars().count() >= 3) {
+                // !pid_was_ours：原 PID 已退出/复用，仅在命令行非空且按边界明确命中条目指纹时动手，杜绝短名误杀。
+                let cmd_lc = cmdline.trim().to_ascii_lowercase();
+                let stem_lc = stem.to_ascii_lowercase();
+                if !cmd_lc.is_empty()
+                    && super::launch::cmd_has_stem_boundary(&cmd_lc, &stem_lc)
+                    && super::launch::is_killable_engine_proc(&pname, &cmdline, Some(stem))
+                {
+                    return kill_pid_tree(pid).is_ok();
+                }
             }
         }
     }
@@ -599,10 +632,11 @@ pub fn kill_owned_dialog_script_pids() -> bool {
         let port_protected = prev_port
             .as_deref()
             .is_some_and(|pt| protected_ports.contains(pt.trim()));
-        if launch_pid_still_ours(&rec) && kill_pid_tree(rec.pid).is_ok() {
+        let pid_ours = launch_pid_still_ours(&rec);
+        if pid_ours && kill_pid_tree(rec.pid).is_ok() {
             killed_any = true;
         }
-        if !port_protected && kill_recorded_port_owner(&k) {
+        if !port_protected && kill_recorded_port_owner(&k, pid_ours) {
             killed_any = true;
         }
         let replaced = launch_pids()
@@ -664,11 +698,12 @@ pub fn kill_owned_model_pids_except(keep_names: &[String]) {
         let port_protected = prev_port
             .as_deref()
             .is_some_and(|pt| protected_ports.contains(pt.trim()));
-        if launch_pid_still_ours(&rec) {
+        let pid_ours = launch_pid_still_ours(&rec);
+        if pid_ours {
             let _ = kill_pid_tree(rec.pid);
         }
         if !port_protected {
-            kill_recorded_port_owner(&k);
+            kill_recorded_port_owner(&k, pid_ours);
         }
         let replaced = launch_pids()
             .lock()
@@ -698,11 +733,12 @@ pub fn kill_all_owned_pids() {
     }
     for (k, rec) in pids {
         let prev_port = port_override_for(&k);
-        if launch_pid_still_ours(&rec) {
+        let pid_ours = launch_pid_still_ours(&rec);
+        if pid_ours {
             let _ = kill_pid_tree(rec.pid);
         }
         if !k.starts_with("tune:") {
-            kill_recorded_port_owner(&k);
+            kill_recorded_port_owner(&k, pid_ours);
         }
         clear_port_override(&k);
         clear_launch_mark(&k);

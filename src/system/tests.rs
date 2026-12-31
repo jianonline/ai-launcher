@@ -128,6 +128,12 @@ mod core_tests {
         let parsed4 = parse_strata_feed_check(tricky).expect("应容忍前导含花括号日志且省略 offered 键");
         assert_eq!(parsed4.shape_engines.len(), 1);
         assert_eq!(parsed4.shape_engines[0].note, "withdrawn for crash");
+
+        // 尾部非 JSON 日志含 `}` 仍须完整解析
+        let trailing = "{\"schema_version\":1,\"shape_engines\":[{\"shape\":\"nemochonk\",\"component\":\"strata-nemochonk\",\"installed\":\"0.1.99\",\"offered\":\"0.1.99\",\"status\":\"current\"}]}\nwarn: {retry}";
+        let parsed5 = parse_strata_feed_check(trailing).expect("应容忍尾部含右花括号日志");
+        assert_eq!(parsed5.shape_engines.len(), 1);
+        assert_eq!(parsed5.shape_engines[0].shape, "nemochonk");
     }
 
     #[test]

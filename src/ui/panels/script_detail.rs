@@ -748,7 +748,12 @@ impl App {
                                         if self.chat_ui.last_auto_model_key.as_deref()
                                             == Some(old_qkey.as_str())
                                         {
-                                            self.chat_ui.last_auto_model_key = Some(new_qkey);
+                                            self.chat_ui.last_auto_model_key = Some(new_qkey.clone());
+                                        }
+                                        if self.chat_ui.synced_model_key.as_deref()
+                                            == Some(old_qkey.as_str())
+                                        {
+                                            self.chat_ui.synced_model_key = Some(new_qkey);
                                         }
                                         self.edit_key = None;
                                         self.edit_script_port_key = None;

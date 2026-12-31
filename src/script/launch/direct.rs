@@ -26,7 +26,7 @@ fn llama_kv_is_quantized(kv: &str) -> bool {
     !s.is_empty() && !matches!(s.as_str(), "f32" | "f16" | "bf16")
 }
 
-/// 跨引擎切换时把 KV cache 类型规范化为 Strata 认识的值（保留 NemoChonk 原生 bf16/q8_0 与 Glimmer 原生 auto/q5_0/q4_1/nvfp4）。
+/// 跨引擎切换时把 KV cache 类型规范化为 Strata 认识的值（保留 NemoChonk 0.2.47+ 原生 bf16/q8_0/q4_0/fp8 与 Glimmer 原生 auto/q5_0/q4_1/nvfp4）。
 fn sanitize_strata_kv_for_model(raw: &str, is_nemochonk: bool) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -34,8 +34,10 @@ fn sanitize_strata_kv_for_model(raw: &str, is_nemochonk: bool) -> Option<String>
     }
     if is_nemochonk {
         return match s.as_str() {
-            "bf16" | "q8_0" | "q4_0" => Some(s),
-            "int8" => Some("q8_0".to_string()),
+            "bf16" | "q8_0" | "q4_0" | "fp8" => Some(s),
+            "int8" | "q8" => Some("q8_0".to_string()),
+            "int4" | "q4" => Some("q4_0".to_string()),
+            "e4m3" | "f8_e4m3" => Some("fp8".to_string()),
             _ => None,
         };
     }

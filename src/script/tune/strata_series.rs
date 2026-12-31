@@ -32,6 +32,7 @@ pub fn identify_strata_series_from_fields(
 ) -> Option<StrataSeriesInfo> {
     let arch_low = arch.trim().to_ascii_lowercase();
     let exe_low = exe.trim().replace('\\', "/").to_ascii_lowercase();
+    let exe_name = exe_low.rsplit('/').next().unwrap_or("");
     let parent = std::path::Path::new(path.trim())
         .parent()
         .and_then(|p| p.file_name())
@@ -44,14 +45,55 @@ pub fn identify_strata_series_from_fields(
     let combined = format!("{} {} {} {}", name.trim(), fname, parent, arch.trim());
     let low = combined.to_ascii_lowercase();
 
-    let is_qwen4 = exe_low.contains("q4-lite")
-        || exe_low.contains("q4_lite")
+    let fname_low = fname.to_ascii_lowercase();
+    let name_low = name.trim().to_ascii_lowercase();
+    let id_text = format!("{} {}", name_low, fname_low);
+    let other_explicit = exe_name.contains("glimmer")
+        || matches!(arch_low.as_str(), "muse-glimmer" | "muse_glimmer" | "glimmer")
+        || id_text.contains("glimmer")
+        || exe_name.contains("inkling")
+        || matches!(arch_low.as_str(), "inkling2" | "inkling2_loop")
+        || id_text.contains("inkling")
+        || exe_name.contains("hy4")
+        || matches!(arch_low.as_str(), "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4_flash" | "hy4.1-flash" | "hy4.1_flash" | "hy4.1" | "hy4")
+        || id_text.contains("hy4.1-flash")
+        || id_text.contains("hy4.1_flash")
+        || id_text.contains("hy4-flash")
+        || id_text.contains("hy4_flash")
+        || id_text.contains("hy4flash")
+        || id_text.contains("hy_v4_flash")
+        || exe_name.contains("ling32")
+        || arch_low == "ling32"
+        || id_text.contains("ling32")
+        || id_text.contains("ling-3.2")
+        || id_text.contains("ling_3.2")
+        || exe_name.contains("dsv41")
+        || exe_name.contains("deepseek41")
+        || matches!(arch_low.as_str(), "dsv41" | "deepseek41")
+        || id_text.contains("dsv41")
+        || id_text.contains("deepseek41")
+        || id_text.contains("deepseek-v4.1")
+        || id_text.contains("deepseek_v4_1")
+        || exe_name.contains("nemochonk")
+        || arch_low == "nemochonk"
+        || arch_low.starts_with("nemochonk_")
+        || id_text.contains("nemochonk")
+        || id_text.contains("nemo-chonk")
+        || arch_low == "qwen35moe"
+        || id_text.contains("qwen3.6")
+        || id_text.contains("qwen3-6")
+        || id_text.contains("qwen3_6")
+        || id_text.contains("qwen3.8")
+        || id_text.contains("flash-next");
+    let qwen4_explicit = exe_name.contains("q4-lite")
+        || exe_name.contains("q4_lite")
         || matches!(arch_low.as_str(), "qwen4exp_q4_lite" | "qwen4_moe")
-        || low.contains("qwen4-35b-a3b")
-        || low.contains("qwen4_35b_a3b")
-        || low.contains("q4_lite")
-        || low.contains("q4-lite")
-        || (arch_low == "qwen4exp" && low.contains("35b") && low.contains("a3b"));
+        || (!other_explicit
+            && (low.contains("qwen4-35b-a3b")
+                || low.contains("qwen4_35b_a3b")
+                || (arch_low == "qwen4exp" && low.contains("35b") && low.contains("a3b"))));
+    let is_qwen4 = qwen4_explicit
+        || (!other_explicit && (low.contains("q4_lite") || low.contains("q4-lite")));
     if is_qwen4 {
         const QWEN4_BUILDS: &[&str] = &[
             "UkisAI-GSQ-RCO-IQ3_XXS",
@@ -136,7 +178,7 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
-    let is_glimmer = exe_low.contains("glimmer")
+    let is_glimmer = exe_name.contains("glimmer")
         || matches!(arch_low.as_str(), "muse-glimmer" | "muse_glimmer" | "glimmer")
         || low.contains("muse-glimmer")
         || low.contains("muse_glimmer")
@@ -172,7 +214,7 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
-    let is_inkling = exe_low.contains("inkling")
+    let is_inkling = exe_name.contains("inkling")
         || matches!(arch_low.as_str(), "inkling2" | "inkling2_loop")
         || low.contains("inkling");
     if is_inkling {
@@ -193,7 +235,6 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
-    let exe_name = exe_low.rsplit('/').next().unwrap_or("");
     let is_hy4 = exe_name.contains("hy4")
         || matches!(arch_low.as_str(), "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4_flash" | "hy4.1-flash" | "hy4.1_flash" | "hy4.1" | "hy4")
         || low.contains("hy4.1-flash")
@@ -241,7 +282,7 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
-    let is_ling32 = exe_low.contains("ling32")
+    let is_ling32 = exe_name.contains("ling32")
         || arch_low == "ling32"
         || low.contains("ling-3.2")
         || low.contains("ling_3.2")
@@ -258,7 +299,8 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
-    let is_dsv41 = exe_low.contains("dsv41")
+    let is_dsv41 = exe_name.contains("dsv41")
+        || exe_name.contains("deepseek41")
         || matches!(arch_low.as_str(), "dsv41" | "deepseek41")
         || low.contains("deepseek-v4.1")
         || low.contains("deepseek_v4_1")
@@ -291,8 +333,9 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
-    let is_nemochonk = exe_low.contains("nemochonk")
+    let is_nemochonk = exe_name.contains("nemochonk")
         || arch_low == "nemochonk"
+        || arch_low.starts_with("nemochonk_")
         || low.contains("nemochonk")
         || low.contains("nemo-chonk");
     if is_nemochonk {
@@ -405,7 +448,18 @@ pub fn identify_strata_model(m: &crate::model_store::LlamaModel) -> Option<Strat
 pub fn identify_strata_config(cfg_path: &Path) -> Option<StrataSeriesInfo> {
     let raw = std::fs::read_to_string(cfg_path).ok()?;
     let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
-    let arch = v.get("arch").and_then(|x| x.as_str()).unwrap_or("");
+    let arch = v
+        .get("arch")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("architecture")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
     let exe = v.get("exe").and_then(|x| x.as_str()).unwrap_or("");
     let model = v.get("model").and_then(|x| x.as_str()).unwrap_or("");
     let family = v.get("family").and_then(|x| x.as_str()).unwrap_or("");
@@ -452,15 +506,53 @@ pub fn identify_strata_config(cfg_path: &Path) -> Option<StrataSeriesInfo> {
             || obj.contains_key("nemochonk_vision_device")
             || obj.contains_key("nemochonk_tier")
     });
+    let has_hy4_hint = v.as_object().is_some_and(|obj| {
+        obj.contains_key("hy4_engram")
+            || obj.contains_key("hy4_engram_quant")
+            || obj.contains_key("hy4_dfly")
+            || obj.contains_key("hy4_vision")
+            || obj.contains_key("hy4_gguf_build")
+    });
+    let has_glimmer_hint = v.as_object().is_some_and(|obj| {
+        obj.contains_key("glimmer_mmproj")
+            || obj.contains_key("glimmer_vision_device")
+            || obj.contains_key("glimmer_draft")
+    });
+    let has_dsv41_hint = v.as_object().is_some_and(|obj| {
+        obj.contains_key("dsv41_engram")
+            || obj.contains_key("dsv41_dspark")
+            || obj.contains_key("dsv41_mmproj")
+            || obj.contains_key("dsv41_vision_device")
+    });
     let mut display = format!(
         "{} {} {} {} {} {} {} {}",
         family, model, model_name, shape_title, display_name, base_family, base_model, fname_fallback
     );
-    if has_qwen4_hint && !display.to_ascii_lowercase().contains("qwen4-35b-a3b") {
+    let disp_low = display.to_ascii_lowercase();
+    if has_qwen4_hint
+        && !(has_nemochonk_hint || has_hy4_hint || has_glimmer_hint || has_dsv41_hint)
+        && !disp_low.contains("qwen4-35b-a3b")
+    {
         display.push_str(" qwen4-35b-a3b");
     }
-    if has_nemochonk_hint && !display.to_ascii_lowercase().contains("nemochonk") {
+    if has_nemochonk_hint && !disp_low.contains("nemochonk") {
         display.push_str(" nemochonk");
+    }
+    if has_hy4_hint
+        && !disp_low.contains("hy4.1-flash")
+        && !disp_low.contains("hy4.1_flash")
+        && !disp_low.contains("hy4-flash")
+        && !disp_low.contains("hy4_flash")
+        && !disp_low.contains("hy4flash")
+        && !disp_low.contains("hy_v4_flash")
+    {
+        display.push_str(" hy4.1-flash");
+    }
+    if has_glimmer_hint && !disp_low.contains("glimmer") {
+        display.push_str(" glimmer");
+    }
+    if has_dsv41_hint && !disp_low.contains("dsv41") && !disp_low.contains("deepseek41") {
+        display.push_str(" dsv41");
     }
     let path_hint = [arg_model, arg_native, shard1, dir, arg_ple]
         .into_iter()

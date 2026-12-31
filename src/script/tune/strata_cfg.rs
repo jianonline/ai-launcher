@@ -124,6 +124,14 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .and_then(|g| g.get(1).cloned())
 }
 
+fn flag_value_last(args: &[String], flag: &str) -> Option<String> {
+    arg_groups(args)
+        .iter()
+        .rev()
+        .find(|g| group_flag(g) == Some(flag))
+        .and_then(|g| g.get(1).cloned())
+}
+
 /// user_args 覆盖 args（同 flag 整组替换）。
 fn effective_args(args: &[String], user: &[String]) -> Vec<String> {
     let ug = arg_groups(user);
@@ -179,12 +187,19 @@ fn ctx_tokens_label(v: &str) -> String {
 /// 猜错会让引擎启动即退（Qwen4 的 .strata 构建只认 `--max-ctx`），所以按
 /// Strata 自己 `strata_cli/launch/runner.py` 的规则来。
 fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[String]) -> &'static str {
-    let arch = cfg
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let arch = cfg_arch_lower(cfg);
+    let exe_name = exe_basename_lower(cfg);
+    let hy4_ctx = |args: &[String], exe_name: &str| -> &'static str {
+        let model_arg = flag_value(args, "--model")
+            .or_else(|| flag_value(args, "--native"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if model_arg.ends_with(".gguf") || exe_name.contains("hy4-gguf") {
+            "--max-context"
+        } else {
+            "--context"
+        }
+    };
     match arch.as_str() {
         "qwen4exp_q4_lite" => {
             let model_arg = flag_value(args, "--model")
@@ -214,29 +229,28 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
             }
         }
         "ling32" | "nemochonk" | "muse-glimmer" | "muse_glimmer" | "glimmer" => "--ctx",
+        a if a.starts_with("nemochonk_") => "--ctx",
         "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4_flash" | "hy4.1-flash"
-        | "hy4.1_flash" | "hy4.1" | "hy4" => {
-            let model_arg = flag_value(args, "--model")
-                .or_else(|| flag_value(args, "--native"))
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if model_arg.ends_with(".gguf") {
-                "--max-context"
-            } else {
-                "--context"
-            }
-        }
+        | "hy4.1_flash" | "hy4.1" | "hy4" => hy4_ctx(args, &exe_name),
         "deepseek41" | "dsv41" => "--max-context",
         _ => {
             if strata_cfg_is_hy4_engine(cfg) {
+                hy4_ctx(args, &exe_name)
+            } else if strata_cfg_is_nemochonk_engine(cfg)
+                || strata_cfg_is_glimmer_engine(cfg)
+                || exe_name.contains("ling32")
+            {
+                "--ctx"
+            } else if strata_cfg_is_qwen4_engine(cfg) {
                 let model_arg = flag_value(args, "--model")
                     .or_else(|| flag_value(args, "--native"))
                     .unwrap_or_default()
                     .to_ascii_lowercase();
-                if model_arg.ends_with(".gguf") {
+                let is_explicit_main = exe_name == "strata" || exe_name == "strata.exe";
+                if model_arg.ends_with(".gguf") || is_explicit_main {
                     "--max-context"
                 } else {
-                    "--context"
+                    "--max-ctx"
                 }
             } else {
                 "--max-context"
@@ -245,38 +259,44 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
     }
 }
 
-/// 已知架构在 `user_args` 未预设 `--kv`/`--kv-dtype` 时，返回对应的默认 KV flag 名；`arch` 缺失时兜底检查 `exe`。
-fn default_kv_flag(cfg: &serde_json::Map<String, serde_json::Value>) -> Option<&'static str> {
-    let arch = cfg
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let exe = cfg
+/// 提取 `exe` 字段的文件名（小写，兼容 Windows 反斜杠），避免父目录名子串误判引擎家族。
+fn exe_basename_lower(obj: &serde_json::Map<String, serde_json::Value>) -> String {
+    let raw = obj
         .get("exe")
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .trim()
+        .replace('\\', "/")
         .to_ascii_lowercase();
+    raw.rsplit('/').next().unwrap_or("").to_string()
+}
+
+/// 已知架构在 `user_args` 未预设 `--kv`/`--kv-dtype` 时，返回对应的默认 KV flag 名；`arch` 缺失时兜底检查 `architecture` 与家族判定。
+fn default_kv_flag(cfg: &serde_json::Map<String, serde_json::Value>) -> Option<&'static str> {
+    let arch = cfg_arch_lower(cfg);
+    let exe_name = exe_basename_lower(cfg);
     match arch.as_str() {
         "inkling2" | "inkling2_loop" => Some("--kv-dtype"),
-        "qwen4exp_q4_lite" | "qwen4exp" | "qwen35moe" | "muse-glimmer" | "muse_glimmer"
-        | "glimmer" | "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4" | "ling32"
-        | "dsv41" | "deepseek41" | "nemochonk" => Some("--kv"),
-        "" => {
-            if exe.contains("inkling") {
+        "qwen4exp_q4_lite" | "qwen4_moe" | "qwen4exp" | "qwen35moe" | "muse-glimmer"
+        | "muse_glimmer" | "glimmer" | "hy4flash" | "hy_v4_flash" | "hy4-flash" | "hy4_flash"
+        | "hy4.1-flash" | "hy4.1_flash" | "hy4.1" | "hy4" | "ling32" | "dsv41" | "deepseek41"
+        | "nemochonk" => Some("--kv"),
+        a if a.starts_with("nemochonk_") => Some("--kv"),
+        _ => {
+            if strata_cfg_is_inkling_engine(cfg) || exe_name.contains("inkling") {
                 Some("--kv-dtype")
-            } else if ["glimmer", "dsv41", "deepseek41", "hy4", "nemochonk", "ling32", "q4-lite", "q4_lite"]
-                .iter()
-                .any(|k| exe.contains(k))
+            } else if strata_cfg_is_hy4_engine(cfg)
+                || strata_cfg_is_nemochonk_engine(cfg)
+                || strata_cfg_is_glimmer_engine(cfg)
+                || strata_cfg_is_dsv41_engine(cfg)
+                || strata_cfg_is_qwen4_engine(cfg)
+                || exe_name.contains("ling32")
             {
                 Some("--kv")
             } else {
                 None
             }
         }
-        _ => None,
     }
 }
 
@@ -336,9 +356,35 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
     {
         p.kv = v;
     }
-    p.drafting = flag_value(&eff, "--drafting")
+    let cli_drafting = flag_value(&eff, "--drafting");
+    let raw_drafting = cli_drafting
+        .clone()
         .or_else(|| v.get("drafting").and_then(|s| s.as_str()).map(str::to_string))
         .unwrap_or_default();
+    // Strata 0.2.47 (#12332)：旧 setup.py 曾在已启用 DMTP-5 的 NemoChonk 配置里误写占位 "drafting": "off"
+    let is_nemochonk_cfg = v.as_object().is_some_and(strata_cfg_is_nemochonk_engine);
+    let user_explicit_off = v
+        .get("ui_drafting_off")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let has_nemochonk_dmtp5 = v
+        .get("nemochonk_dmtp5")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || flag_value(&eff, "--dmtp5").is_some_and(|s| !s.trim().is_empty())
+        || flag_value(&eff, "--spec-pack").is_some_and(|s| !s.trim().is_empty())
+        || flag_value(&eff, "--mtp-dir").is_some_and(|s| !s.trim().is_empty())
+        || flag_value(&eff, "--mtp-gguf").is_some_and(|s| !s.trim().is_empty());
+    p.drafting = if is_nemochonk_cfg
+        && cli_drafting.is_none()
+        && !user_explicit_off
+        && raw_drafting.trim().eq_ignore_ascii_case("off")
+        && has_nemochonk_dmtp5
+    {
+        String::new()
+    } else {
+        raw_drafting
+    };
     if let Some(v) = flag_value(&eff, "--draft") {
         p.draft = if v.eq_ignore_ascii_case("off") {
             "off".to_string()
@@ -438,6 +484,21 @@ fn strata_cfg_is_q4_lite_standalone(obj: &serde_json::Map<String, serde_json::Va
         || exe.ends_with("/strata-q4-lite.exe")
 }
 
+fn cfg_arch_lower(obj: &serde_json::Map<String, serde_json::Value>) -> String {
+    obj.get("arch")
+        .and_then(|a| a.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("architecture")
+                .and_then(|a| a.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 fn strata_cfg_is_qwen4_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     if strata_cfg_is_hy4_engine(obj)
         || strata_cfg_is_glimmer_engine(obj)
@@ -447,13 +508,11 @@ fn strata_cfg_is_qwen4_engine(obj: &serde_json::Map<String, serde_json::Value>) 
     {
         return false;
     }
-    let arch = obj.get("arch").and_then(|a| a.as_str()).unwrap_or("").trim();
-    let exe = obj
-        .get("exe")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if arch.eq_ignore_ascii_case("qwen4exp_q4_lite") || exe.contains("strata-q4-lite") {
+    let arch = cfg_arch_lower(obj);
+    let exe_name = exe_basename_lower(obj);
+    if matches!(arch.as_str(), "qwen4exp_q4_lite" | "qwen4_moe")
+        || exe_name.contains("strata-q4-lite")
+    {
         return true;
     }
     if [
@@ -497,17 +556,9 @@ pub fn strata_cfg_uses_legacy_q4_lite(path: &Path) -> bool {
 }
 
 fn strata_cfg_is_nemochonk_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let arch = obj
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let exe = obj
-        .get("exe")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if arch == "nemochonk" || exe.contains("nemochonk") {
+    let arch = cfg_arch_lower(obj);
+    let exe_name = exe_basename_lower(obj);
+    if arch == "nemochonk" || arch.starts_with("nemochonk_") || exe_name.contains("nemochonk") {
         return true;
     }
     [
@@ -521,22 +572,15 @@ fn strata_cfg_is_nemochonk_engine(obj: &serde_json::Map<String, serde_json::Valu
 }
 
 fn strata_cfg_is_glimmer_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let arch = obj
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let exe = obj
-        .get("exe")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let arch = cfg_arch_lower(obj);
+    let exe_name = exe_basename_lower(obj);
     let family = obj
         .get("family")
         .and_then(|s| s.as_str())
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
-    if arch.contains("glimmer") || exe.contains("glimmer") || family == "glimmer" {
+    if arch.contains("glimmer") || exe_name.contains("glimmer") || family == "glimmer" {
         return true;
     }
     ["glimmer_mmproj", "glimmer_vision_device", "glimmer_draft"]
@@ -545,25 +589,18 @@ fn strata_cfg_is_glimmer_engine(obj: &serde_json::Map<String, serde_json::Value>
 }
 
 fn strata_cfg_is_dsv41_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let arch = obj
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let exe = obj
-        .get("exe")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let arch = cfg_arch_lower(obj);
+    let exe_name = exe_basename_lower(obj);
     let family = obj
         .get("family")
         .and_then(|s| s.as_str())
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     if matches!(arch.as_str(), "deepseek41" | "dsv41")
         || matches!(family.as_str(), "dsv41" | "deepseek41")
-        || exe.contains("dsv41")
-        || exe.contains("deepseek41")
+        || exe_name.contains("dsv41")
+        || exe_name.contains("deepseek41")
     {
         return true;
     }
@@ -578,12 +615,7 @@ fn strata_cfg_is_dsv41_engine(obj: &serde_json::Map<String, serde_json::Value>) 
 }
 
 fn strata_cfg_is_hy4_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let arch = obj
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let arch = cfg_arch_lower(obj);
     let exe_raw = obj
         .get("exe")
         .and_then(|s| s.as_str())
@@ -619,46 +651,26 @@ fn strata_cfg_is_hy4_engine(obj: &serde_json::Map<String, serde_json::Value>) ->
     {
         return true;
     }
-    ["hy4_engram", "hy4_dfly", "hy4_vision", "hy4_gguf_build"]
+    ["hy4_engram", "hy4_engram_quant", "hy4_dfly", "hy4_vision", "hy4_gguf_build"]
         .iter()
         .any(|k| obj.contains_key(*k))
 }
 
 fn strata_cfg_is_inkling_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let arch = obj
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let exe = obj
-        .get("exe")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    arch.contains("inkling") || exe.contains("inkling")
+    let arch = cfg_arch_lower(obj);
+    let exe_name = exe_basename_lower(obj);
+    arch.contains("inkling") || exe_name.contains("inkling")
 }
 
 fn strata_cfg_is_non_inkling_shape(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let arch = obj
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let exe_raw = obj
-        .get("exe")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    let exe_name = exe_raw.rsplit('/').next().unwrap_or("");
-    matches!(
-        arch.as_str(),
-        "muse-glimmer" | "muse_glimmer" | "glimmer" | "deepseek41" | "dsv41" | "hy4flash"
-            | "hy4-flash" | "hy4_flash" | "hy4.1-flash" | "hy4.1_flash" | "hy4.1"
-            | "hy_v4_flash" | "hy4" | "nemochonk" | "ling32"
-    ) || ["glimmer", "dsv41", "deepseek41", "hy4", "nemochonk", "ling32"]
-        .iter()
-        .any(|k| exe_name.contains(k))
+    let arch = cfg_arch_lower(obj);
+    let exe_name = exe_basename_lower(obj);
+    strata_cfg_is_glimmer_engine(obj)
+        || strata_cfg_is_dsv41_engine(obj)
+        || strata_cfg_is_hy4_engine(obj)
+        || strata_cfg_is_nemochonk_engine(obj)
+        || arch == "ling32"
+        || exe_name.contains("ling32")
 }
 
 fn strata_cfg_effort_shape(obj: &serde_json::Map<String, serde_json::Value>) -> &'static str {
@@ -711,6 +723,8 @@ fn incompatible_user_flags_for(
             "--kv-prealloc",
             "--vram-reserve",
         ]
+    } else if strata_cfg_is_inkling_engine(obj) {
+        &["--prompt-cache-spread"]
     } else {
         &[]
     }
@@ -1019,23 +1033,24 @@ pub fn save_strata_params_to_config(
     // Strata 0.2.34 起 Qwen4 全系（含 AMD）固定走主引擎 strata：并发槽写主引擎的 --batch N；其他引擎仍写 --parallel
     let is_qwen4_main_concurrency = strata_cfg_is_qwen4_engine(obj) && !strata_cfg_is_inkling_engine(obj);
 
-    // 上下文：沿用配置里已有的 flag 名（各引擎/注入器写法不同）
-    for flag in STRATA_CTX_FLAGS {
-        set_group(&mut groups, flag, None);
-    }
-    match ctx_label_tokens(&p.context) {
-        Some(num) if num != "0" => {
-            let flag = STRATA_CTX_FLAGS
-                .iter()
-                .find(|f| flag_present(&eff, f))
-                .copied()
-                .unwrap_or_else(|| default_ctx_flag(obj, &eff));
-            set_group(&mut groups, flag, Some(num));
+    // 上下文：先校验再修改，非法值保留原配置不动
+    let ctx_trim = p.context.trim();
+    if ctx_trim.is_empty() {
+        for flag in STRATA_CTX_FLAGS {
+            set_group(&mut groups, flag, None);
         }
-        _ if !p.context.trim().is_empty() => {
-            ignored.push("上下文".to_string());
+    } else if let Some(num) = ctx_label_tokens(ctx_trim).filter(|n| n != "0") {
+        for flag in STRATA_CTX_FLAGS {
+            set_group(&mut groups, flag, None);
         }
-        _ => {}
+        let flag = STRATA_CTX_FLAGS
+            .iter()
+            .find(|f| flag_present(&eff, f))
+            .copied()
+            .unwrap_or_else(|| default_ctx_flag(obj, &eff));
+        set_group(&mut groups, flag, Some(num));
+    } else {
+        ignored.push("上下文".to_string());
     }
 
     // 并行槽：Qwen4 主引擎写 --batch N（并清掉旧 --parallel）；Inkling 等仍用 --parallel
@@ -1066,24 +1081,40 @@ pub fn save_strata_params_to_config(
         }
     }
 
-    // KV 格式：配置里已有哪种写法就写哪种，未知架构不瞎猜，已知架构按架构默认 flag
-    for flag in STRATA_KV_FLAGS {
-        set_group(&mut groups, flag, None);
-    }
+    // KV 格式：先校验/归一化再改写，非法或不支持档位保留原有配置不动；
+    // NemoChonk 0.2.47+ 归一化别名（int8/q8→q8_0, int4/q4→q4_0, e4m3/f8_e4m3→fp8）并拒绝不支持档位。
     let kv = p.kv.trim();
-    if !kv.is_empty() {
+    if kv.is_empty() {
+        for flag in STRATA_KV_FLAGS {
+            set_group(&mut groups, flag, None);
+            clear_base(&mut base_groups, &mut base_changed, flag);
+        }
+    } else {
+        let is_nemochonk_kv = strata_cfg_is_nemochonk_engine(obj);
+        let norm_kv: Option<String> = if is_nemochonk_kv {
+            match kv.to_ascii_lowercase().as_str() {
+                "bf16" | "q8_0" | "q4_0" | "fp8" => Some(kv.to_ascii_lowercase()),
+                "int8" | "q8" => Some("q8_0".to_string()),
+                "int4" | "q4" => Some("q4_0".to_string()),
+                "e4m3" | "f8_e4m3" => Some("fp8".to_string()),
+                _ => None,
+            }
+        } else {
+            Some(kv.to_string())
+        };
         let target_kv = STRATA_KV_FLAGS
             .iter()
             .copied()
             .find(|f| flag_present(&eff, f))
             .or_else(|| default_kv_flag(obj));
-        match target_kv {
-            Some(flag) => set_group(&mut groups, flag, Some(kv.to_string())),
-            None => ignored.push("KV 缓存".to_string()),
-        }
-    } else {
-        for flag in STRATA_KV_FLAGS {
-            clear_base(&mut base_groups, &mut base_changed, flag);
+        match (target_kv, norm_kv) {
+            (Some(flag), Some(val)) => {
+                for f in STRATA_KV_FLAGS {
+                    set_group(&mut groups, f, None);
+                }
+                set_group(&mut groups, flag, Some(val));
+            }
+            _ => ignored.push("KV 缓存".to_string()),
         }
     }
 
@@ -1106,8 +1137,8 @@ pub fn save_strata_params_to_config(
         || (!is_q4_standalone && !is_qwen4 && !is_nemochonk && !is_hy4 && !is_other_shape);
     // Strata 0.2.45+：Qwen4 主引擎、NemoChonk（全 4 后端）与 Hy4.1-Flash 均支持 `--kv-resident`（含 `0` = 显式禁用自动常驻）
     let allow_kv_resident = !is_q4_standalone && (is_nemochonk || is_hy4 || !is_other_shape);
-    // Strata 0.2.38–0.2.46 在 shape 引擎（glimmer/dsv41/hy4/nemochonk/ling32）上会拒绝 --prompt-cache-spread
-    if is_other_shape || is_nemochonk || is_hy4 {
+    // Strata 0.2.38–0.2.47 在全部 shape 引擎（glimmer/dsv41/hy4/nemochonk/ling32/inkling2）上均拒绝 --prompt-cache-spread
+    if is_other_shape || is_nemochonk || is_hy4 || strata_cfg_is_inkling_engine(obj) {
         set_group(&mut groups, "--prompt-cache-spread", None);
         clear_base(&mut base_groups, &mut base_changed, "--prompt-cache-spread");
     }
@@ -1154,26 +1185,30 @@ pub fn save_strata_params_to_config(
     } else if !kvo.is_empty() {
         ignored.push("KV 卸载 (--kv-offload)".to_string());
     }
-    set_group(&mut groups, "--kv-resident", None);
-    clear_base(&mut base_groups, &mut base_changed, "--kv-resident");
     let kvr = p.kv_resident.trim();
     if allow_kv_resident {
-        if !kvr.is_empty() {
-            if let Some(tokens) = ctx_label_tokens(kvr) {
-                set_group(&mut groups, "--kv-resident", Some(tokens.clone()));
-                if obj.contains_key("kv_resident") {
-                    if let Ok(n) = tokens.parse::<u64>() {
-                        obj.insert("kv_resident".to_string(), serde_json::Value::from(n));
-                    }
+        if kvr.is_empty() {
+            set_group(&mut groups, "--kv-resident", None);
+            clear_base(&mut base_groups, &mut base_changed, "--kv-resident");
+            obj.remove("kv_resident");
+        } else if let Some(tokens) = ctx_label_tokens(kvr) {
+            set_group(&mut groups, "--kv-resident", Some(tokens.clone()));
+            clear_base(&mut base_groups, &mut base_changed, "--kv-resident");
+            if obj.contains_key("kv_resident") {
+                if let Ok(n) = tokens.parse::<u64>() {
+                    obj.insert("kv_resident".to_string(), serde_json::Value::from(n));
                 }
-            } else {
-                ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
             }
         } else {
-            obj.remove("kv_resident");
+            ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
         }
-    } else if !kvr.is_empty() {
-        ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
+    } else {
+        set_group(&mut groups, "--kv-resident", None);
+        clear_base(&mut base_groups, &mut base_changed, "--kv-resident");
+        obj.remove("kv_resident");
+        if !kvr.is_empty() {
+            ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
+        }
     }
 
     // 按需延迟加载（server.py 顶层 lazy_load 布尔字段）
@@ -1210,36 +1245,61 @@ pub fn save_strata_params_to_config(
         clear_base(&mut base_groups, &mut base_changed, "--gpu");
     }
 
-    // 空闲自动卸载：Strata 0.2.44 `serve/server.py` 仅认顶层 `idle_unload_s`（秒），同步移除旧键 `idle_unload_minutes`
-    set_group(&mut groups, "--idle-unload", None);
-    clear_base(&mut base_groups, &mut base_changed, "--idle-unload");
+    // 空闲自动卸载：Strata 0.2.44+ `serve/server.py` 仅认顶层 `idle_unload_s`（秒），同步移除旧键 `idle_unload_minutes`；
+    // 非 60 整数倍原样保存时（mins == orig.div_ceil(60)）保留原秒数；非法值不抹掉原有配置。
     let idle_s = p.idle_unload.trim();
     if idle_s.is_empty() {
+        set_group(&mut groups, "--idle-unload", None);
+        clear_base(&mut base_groups, &mut base_changed, "--idle-unload");
         obj.remove("idle_unload_s");
         obj.remove("idle_unload_minutes");
     } else if let Ok(mins) = idle_s.parse::<u64>() {
+        set_group(&mut groups, "--idle-unload", None);
+        clear_base(&mut base_groups, &mut base_changed, "--idle-unload");
+        let prev_secs = flag_value(&eff, "--idle-unload")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| obj.get("idle_unload_s").and_then(|x| x.as_u64()));
         obj.remove("idle_unload_minutes");
+        let new_secs = if prev_secs.is_some_and(|s| s.div_ceil(60) == mins) {
+            prev_secs.unwrap()
+        } else {
+            mins.saturating_mul(60)
+        };
         obj.insert(
             "idle_unload_s".to_string(),
-            serde_json::Value::from(mins.saturating_mul(60)),
+            serde_json::Value::from(new_secs),
         );
     } else {
         ignored.push("空闲卸载 (idle_unload_s)".to_string());
     }
 
     // 顶层 drafting 字段（Strata 0.2.29+ Qwen4 等运行配置原生支持 mtp / dflash2 / auto / off）
+    let dr_low = p.drafting.trim().to_ascii_lowercase();
     let supports_top_drafting = is_qwen4
         || obj.contains_key("drafting")
-        || matches!(p.drafting.trim(), "dflash2" | "mtp" | "auto" | "off");
+        || flag_present(&eff, "--drafting")
+        || matches!(dr_low.as_str(), "dflash2" | "mtp" | "auto" | "off");
     if supports_top_drafting {
         // 同步清除 user_args / args 中的旧 CLI `--drafting`，防止 load 时优先读到旧 CLI 值
         set_group(&mut groups, "--drafting", None);
         clear_base(&mut base_groups, &mut base_changed, "--drafting");
         let dr = p.drafting.trim();
+        let prev_dr_off = obj
+            .get("drafting")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("off"))
+            || flag_value(&eff, "--drafting")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("off"));
         if dr.is_empty() {
             obj.remove("drafting");
+            obj.remove("ui_drafting_off");
         } else {
             obj.insert("drafting".to_string(), serde_json::Value::String(dr.to_string()));
+            if is_nemochonk && dr.eq_ignore_ascii_case("off") {
+                obj.insert("ui_drafting_off".to_string(), serde_json::Value::Bool(true));
+            } else {
+                obj.remove("ui_drafting_off");
+            }
         }
         // Strata 0.2.32+ 桌面端与 Control 会同时维护 drafting 与 qwen4_mtp_mode，避免重开/准备时被旧值覆盖
         if is_qwen4 || obj.contains_key("qwen4_mtp_mode") {
@@ -1254,6 +1314,14 @@ pub fn save_strata_params_to_config(
                     "qwen4_mtp_mode".to_string(),
                     serde_json::Value::String(m.to_string()),
                 );
+            } else if dr.is_empty()
+                && prev_dr_off
+                && obj
+                    .get("qwen4_mtp_mode")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("off"))
+            {
+                obj.remove("qwen4_mtp_mode");
             }
         }
     } else if !p.drafting.trim().is_empty() {
@@ -1288,18 +1356,22 @@ pub fn save_strata_params_to_config(
         obj.insert("env".to_string(), serde_json::Value::Object(env_map));
     }
 
-    // 思考开关 & 推理强度（顶层 thinking / effort 字段，同步清理 user_args 中残留的 CLI flag）
-    set_group(&mut groups, "--thinking", None);
-    clear_base(&mut base_groups, &mut base_changed, "--thinking");
+    // 思考开关 & 推理强度（顶层 thinking / effort 字段，非法值保留原值并提示 ignored）
     let th = p.thinking.trim().to_ascii_lowercase();
     if th.is_empty() {
+        set_group(&mut groups, "--thinking", None);
+        clear_base(&mut base_groups, &mut base_changed, "--thinking");
         obj.remove("thinking");
         obj.remove("ui_thinking_written");
     } else if matches!(th.as_str(), "on" | "off") {
+        set_group(&mut groups, "--thinking", None);
+        clear_base(&mut base_groups, &mut base_changed, "--thinking");
         obj.insert("thinking".to_string(), serde_json::Value::String(th.clone()));
         if obj.contains_key("ui_thinking_written") {
             obj.insert("ui_thinking_written".to_string(), serde_json::Value::String(th));
         }
+    } else {
+        ignored.push("思考开关 (--thinking)".to_string());
     }
     set_group(&mut groups, "--effort", None);
     clear_base(&mut base_groups, &mut base_changed, "--effort");
@@ -1472,9 +1544,9 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
                 .map(str::to_string)
                 .filter(|s| !s.is_empty())
         })
-        .or_else(|| flag_value(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)))
-        .or_else(|| flag_value(&eff, "--vision-shard").filter(|s| !is_vision_mode_keyword(s)))
-        .or_else(|| flag_value(&eff, "--mmproj"))
+        .or_else(|| flag_value_last(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)))
+        .or_else(|| flag_value_last(&eff, "--vision-shard").filter(|s| !is_vision_mode_keyword(s)))
+        .or_else(|| flag_value_last(&eff, "--mmproj"))
         .unwrap_or_default();
     let gpu = vis
         .and_then(|o| o.get("gpu"))
@@ -1488,7 +1560,7 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
                 .or_else(|| v.get("vision_mode"))
                 .and_then(|s| s.as_str())
                 .map(str::to_string)
-                .or_else(|| flag_value(&eff, "--vision-mode"))
+                .or_else(|| flag_value_last(&eff, "--vision-mode"))
                 .or_else(|| {
                     v.get("ui_vision_device")
                         .and_then(|s| s.as_str())
@@ -1509,15 +1581,63 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
         .and_then(|x| x.as_u64())
         .map(|n| n.to_string())
         .unwrap_or_default();
-    let vis_flag_explicit_off = flag_value(&eff, "--vision")
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"))
-        || flag_value(&eff, "--vision-mode")
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"))
-        || v.get("vision_mode")
-            .and_then(|s| s.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"));
+    // 配对开关优先按 user_args 覆盖层判定；兼容裸 --vision / --vision-mode，且同层并存时以最后出现者为准
+    let mut user_last_off: Option<usize> = None;
+    let mut user_last_on: Option<usize> = None;
+    for (i, grp) in arg_groups(&user).into_iter().enumerate() {
+        let Some(flag) = grp.first().map(|s| s.as_str()) else {
+            continue;
+        };
+        let val = grp.get(1).map(|s| s.trim());
+        match flag {
+            "--no-vision" => user_last_off = Some(i),
+            "--vision" => {
+                if val.is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no")) {
+                    user_last_off = Some(i);
+                } else {
+                    user_last_on = Some(i);
+                }
+            }
+            "--vision-mode" => {
+                if val.is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no")) {
+                    user_last_off = Some(i);
+                } else if val.is_some_and(|s| !s.is_empty()) {
+                    user_last_on = Some(i);
+                }
+            }
+            "--vision-shard" => {
+                if val.is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no")) {
+                    user_last_off = Some(i);
+                } else if val.is_some_and(|s| !s.is_empty()) {
+                    user_last_on = Some(i);
+                }
+            }
+            "--mmproj" if val.is_some_and(|s| !s.is_empty()) => {
+                user_last_on = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let vis_flag_explicit_off = match (user_last_off, user_last_on) {
+        (Some(off_i), Some(on_i)) => off_i > on_i,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => {
+            flag_present(&args, "--no-vision")
+                || flag_value_last(&eff, "--vision")
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"))
+                || flag_value_last(&eff, "--vision-shard")
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"))
+                || flag_value_last(&eff, "--vision-mode")
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"))
+                || v.get("vision_mode")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"))
+        }
+    };
     let enabled = v
         .get("ui_vision_enabled")
         .and_then(|b| b.as_bool())
@@ -1545,12 +1665,16 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
     let obj = v.as_object_mut().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
     })?;
-    obj.insert("ui_vision_enabled".to_string(), serde_json::Value::Bool(cfg.enabled));
     let mm = cfg.mmproj.trim().to_string();
+    let has_vision_obj = obj.get("vision").is_some_and(|v| v.is_object());
+    let eff_enabled = cfg.enabled && (has_vision_obj || !mm.is_empty());
+    obj.insert(
+        "ui_vision_enabled".to_string(),
+        serde_json::Value::Bool(eff_enabled),
+    );
     let args = json_arg_list(obj.get("args"));
     let user = json_arg_list(obj.get("user_args"));
     let eff = effective_args(&args, &user);
-    let has_vision_obj = obj.get("vision").is_some_and(|v| v.is_object());
     let is_nemochonk_vision = !has_vision_obj && strata_cfg_is_nemochonk_engine(obj);
     let is_glimmer_vision =
         !has_vision_obj && !is_nemochonk_vision && strata_cfg_is_glimmer_engine(obj);
@@ -1570,7 +1694,7 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
         && !is_hy4_vision
         && (strata_cfg_is_qwen4_engine(obj)
             || obj.contains_key("ui_vision_device")
-            || flag_value(&eff, "--vision")
+            || flag_value_last(&eff, "--vision")
                 .is_some_and(|s| !is_vision_mode_keyword(&s)));
 
     if is_glimmer_vision || is_dsv41_vision {
@@ -1589,15 +1713,36 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
         set_group(&mut args_groups, "--vision", None);
         if cfg.enabled && !mm.is_empty() {
             let dev = if cfg.gpu { "gpu" } else { "cpu" };
+            user_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
+            args_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
             obj.insert(mm_key.to_string(), serde_json::Value::String(mm.clone()));
             obj.insert(dev_key.to_string(), serde_json::Value::String(dev.to_string()));
             set_group(&mut args_groups, "--mmproj", Some(mm.clone()));
             set_group(&mut args_groups, "--vision-mode", Some(dev.to_string()));
+            if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                own_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
+            }
         } else {
-            obj.remove(mm_key);
+            let prev_vis = obj
+                .remove(mm_key)
+                .and_then(|v| v.as_str().map(str::to_string))
+                .or_else(|| flag_value(&args, "--mmproj"));
             obj.remove(dev_key);
             set_group(&mut args_groups, "--mmproj", None);
             set_group(&mut args_groups, "--vision-mode", None);
+            if let Some(prev) = prev_vis {
+                let rm = obj
+                    .get("own_gguf_files")
+                    .and_then(|x| x.as_object())
+                    .and_then(|m| m.get("mmproj"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|cur| cur == prev);
+                if rm {
+                    if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                        own_obj.remove("mmproj");
+                    }
+                }
+            }
             if is_dsv41_vision {
                 args_groups.retain(|g| {
                     !matches!(
@@ -1631,14 +1776,16 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
             obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
         }
     } else if is_nemochonk_vision {
-        // Strata 0.2.35/0.2.36 NemoChonk .strata pack: 同步顶层键 nemochonk_vision / nemochonk_vision_device
-        // 与 args / args_written 中的 --vision / --vision-mode（实测 Strata 0.2.36 落盘 JSON 同时含两处）。
+        // Strata 0.2.35+ NemoChonk .strata pack（含 0.2.47 Metal CPU Pixtral 视觉）: 同步顶层键
+        // nemochonk_vision / nemochonk_vision_device 与 args / args_written 中的 --vision / --vision-mode，启用时清掉 --no-vision。
         let mut args_groups = arg_groups(&args);
         let mut user_groups = arg_groups(&user);
         set_group(&mut user_groups, "--vision", None);
         set_group(&mut user_groups, "--vision-mode", None);
         if cfg.enabled && !mm.is_empty() {
             let dev = if cfg.gpu { "gpu" } else { "cpu" };
+            user_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
+            args_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
             obj.insert(
                 "nemochonk_vision".to_string(),
                 serde_json::Value::String(mm.clone()),
@@ -1649,11 +1796,43 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
             );
             set_group(&mut args_groups, "--vision", Some(mm.clone()));
             set_group(&mut args_groups, "--vision-mode", Some(dev.to_string()));
+            if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                own_obj.insert("mmproj".to_string(), serde_json::Value::String(mm.clone()));
+            }
         } else {
-            obj.remove("nemochonk_vision");
+            let prev_vis = obj
+                .remove("nemochonk_vision")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .or_else(|| flag_value(&args, "--vision"));
             obj.remove("nemochonk_vision_device");
             set_group(&mut args_groups, "--vision", None);
             set_group(&mut args_groups, "--vision-mode", None);
+            if let Some(prev) = prev_vis {
+                let rm = obj
+                    .get("own_gguf_files")
+                    .and_then(|x| x.as_object())
+                    .and_then(|m| m.get("mmproj"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|cur| cur == prev);
+                if rm {
+                    if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                        own_obj.remove("mmproj");
+                    }
+                }
+            }
+            let is_metal = obj
+                .get("backend")
+                .and_then(|b| b.as_str())
+                .is_some_and(|b| b.trim().eq_ignore_ascii_case("metal"));
+            if is_metal {
+                user_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
+                if !args_groups
+                    .iter()
+                    .any(|g| g.first().map(String::as_str) == Some("--no-vision"))
+                {
+                    args_groups.push(vec!["--no-vision".to_string()]);
+                }
+            }
         }
         if obj.contains_key("ui_vision_device") {
             let ui_dev = if !cfg.enabled || mm.is_empty() {
@@ -1696,6 +1875,8 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
         set_group(&mut args_groups, "--vision", None);
         if cfg.enabled && !mm.is_empty() {
             let dev = if cfg.gpu { "gpu" } else { "cpu" };
+            user_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
+            args_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
             obj.insert(
                 "vision_mode".to_string(),
                 serde_json::Value::String(dev.to_string()),
@@ -1749,7 +1930,7 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
             obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
         }
     } else if is_qwen4_vision {
-        let dev = if !cfg.enabled {
+        let dev = if !eff_enabled {
             "no"
         } else if cfg.gpu {
             "yes"
@@ -1763,7 +1944,9 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
         let mut args_groups = arg_groups(&args);
         let mut user_groups = arg_groups(&user);
         set_group(&mut user_groups, "--vision", None);
-        if cfg.enabled && !mm.is_empty() {
+        if eff_enabled && !mm.is_empty() {
+            user_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
+            args_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
             set_group(&mut args_groups, "--vision", Some(mm.clone()));
         } else {
             set_group(&mut args_groups, "--vision", None);
@@ -1785,13 +1968,13 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
         if !flat_user.is_empty() || obj.contains_key("user_args") {
             obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
         }
-        // Qwen4 运行配置若同时在 own_gguf_files.mmproj 记录视觉路径，同步更新以免重复下载或去重失效
-        if !mm.is_empty() {
+        // Qwen4 运行配置若同时在 own_gguf_files.mmproj 记录视觉路径，仅在启用时同步写入
+        if cfg.enabled && !mm.is_empty() {
             if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
                 own_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
             }
         }
-    } else {
+    } else if eff_enabled || has_vision_obj {
         let vis_val = obj
             .entry("vision".to_string())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -1820,14 +2003,14 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
                 }
             }
         }
-        // Strata 0.2.29 GSQ-RCO 等配置同时在 own_gguf_files.mmproj 记录视觉路径：同步更新以免 Strata 重复下载 mmproj-BF16.gguf
-        if !mm.is_empty() {
+        // Strata 0.2.29 GSQ-RCO 等配置同时在 own_gguf_files.mmproj 记录视觉路径：仅在启用时同步更新
+        if eff_enabled && !mm.is_empty() {
             if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
                 own_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
             }
         }
         if obj.contains_key("ui_vision_device") {
-            let dev = if !cfg.enabled {
+            let dev = if !eff_enabled {
                 "no"
             } else if cfg.gpu {
                 "yes"
@@ -1839,10 +2022,33 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
                 serde_json::Value::String(dev.to_string()),
             );
         }
-        // 同步 --vision 标志：开启时确保 args/user_args 中存在，关闭时整组移除以免残留值 token
+        // 同步 --vision 标志：开启时确保 args/user_args 中存在并清掉 --no-vision，关闭时整组移除以免残留值 token
         let mut args_groups = arg_groups(&args);
         let mut user_groups = arg_groups(&user);
-        if cfg.enabled {
+        if eff_enabled {
+            let had_no_vis_args = args_groups.iter().any(|g| g.first().map(String::as_str) == Some("--no-vision"));
+            let had_no_vis_user = user_groups.iter().any(|g| g.first().map(String::as_str) == Some("--no-vision"));
+            if had_no_vis_args {
+                args_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
+                let flat: Vec<serde_json::Value> = args_groups
+                    .iter()
+                    .flatten()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect();
+                obj.insert("args".to_string(), serde_json::Value::Array(flat.clone()));
+                if obj.contains_key("args_written") {
+                    obj.insert("args_written".to_string(), serde_json::Value::Array(flat));
+                }
+            }
+            if had_no_vis_user {
+                user_groups.retain(|g| g.first().map(String::as_str) != Some("--no-vision"));
+                let flat: Vec<serde_json::Value> = user_groups
+                    .iter()
+                    .flatten()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect();
+                obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+            }
             if !flag_present(&args, "--vision") && !flag_present(&user, "--vision") {
                 user_groups.push(vec!["--vision".to_string()]);
                 let flat: Vec<serde_json::Value> = user_groups
@@ -2036,9 +2242,13 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
         ple_io: flag_value(&eff, "--ple-io").unwrap_or_default(),
         pcie_frac: flag_value(&eff, "--pcie-frac").unwrap_or_default(),
         batch: flag_value(&eff, "--batch").unwrap_or_default(),
-        kv_grow: if flag_present(&eff, "--kv-grow") {
+        kv_grow: if flag_present(&user, "--kv-grow") {
             true
-        } else if flag_present(&eff, "--no-kv-grow") {
+        } else if flag_present(&user, "--no-kv-grow") {
+            false
+        } else if flag_present(&args, "--kv-grow") {
+            true
+        } else if flag_present(&args, "--no-kv-grow") {
             false
         } else {
             v.get("kv_grow").and_then(|b| b.as_bool()).unwrap_or(false)
@@ -2392,6 +2602,17 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
                     );
                 }
             }
+            "" if prev_mtp_mode == "off" => {
+                let cur_dr = obj
+                    .get("drafting")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if cur_dr == "off" {
+                    obj.remove("drafting");
+                }
+            }
             _ => {}
         }
     }
@@ -2538,10 +2759,26 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
     }
 
     let env_trimmed = extra.env_vars.trim();
-    if env_trimmed.is_empty() {
-        obj.remove("env");
-    } else {
-        let mut env_map = serde_json::Map::new();
+    let prev_env = obj
+        .get("env")
+        .and_then(|x| x.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut env_map = serde_json::Map::new();
+    // 保留原 env 中 format_env_map 未展平的非标量键值（避免表单保存时静默丢失）
+    for (k, val) in &prev_env {
+        if !k.eq_ignore_ascii_case("STRATA_QWEN4_ON_MAIN")
+            && !matches!(
+                val,
+                serde_json::Value::String(_)
+                    | serde_json::Value::Number(_)
+                    | serde_json::Value::Bool(_)
+            )
+        {
+            env_map.insert(k.clone(), val.clone());
+        }
+    }
+    if !env_trimmed.is_empty() {
         for line in env_trimmed.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2549,23 +2786,28 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
             }
             if let Some((k, val)) = line.split_once('=') {
                 let kt = k.trim();
+                let vt = val.trim();
                 // 已退役变量：旧表单里残留的行不再写回配置
-                if kt.eq_ignore_ascii_case("STRATA_QWEN4_ON_MAIN") {
+                if kt.eq_ignore_ascii_case("STRATA_QWEN4_ON_MAIN") || kt.is_empty() {
                     continue;
                 }
-                if !kt.is_empty() {
-                    env_map.insert(
-                        kt.to_string(),
-                        serde_json::Value::String(val.trim().to_string()),
-                    );
-                }
+                // 若原有值为 Number/Bool 且文本表示未变，则保留原 JSON 类型
+                let preserved = prev_env.get(kt).and_then(|old| match old {
+                    serde_json::Value::Number(n) if n.to_string() == vt => Some(old.clone()),
+                    serde_json::Value::Bool(b) if b.to_string() == vt => Some(old.clone()),
+                    _ => None,
+                });
+                env_map.insert(
+                    kt.to_string(),
+                    preserved.unwrap_or_else(|| serde_json::Value::String(vt.to_string())),
+                );
             }
         }
-        if env_map.is_empty() {
-            obj.remove("env");
-        } else {
-            obj.insert("env".to_string(), serde_json::Value::Object(env_map));
-        }
+    }
+    if env_map.is_empty() {
+        obj.remove("env");
+    } else {
+        obj.insert("env".to_string(), serde_json::Value::Object(env_map));
     }
 
     let clear_base = |base: &mut Vec<Vec<String>>, changed: &mut bool, flag: &str| {
@@ -2925,6 +3167,7 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
         (&["--dspark-gguf"], true),
         (&["--dfly-model"], true),
         (&["--session-cache-dir"], true),
+        (&["--conversation-spill-dir"], true),
         (&["--ngram"], true),
         (&["--dflash"], true),
         (&["--mtp", "--mtp-gguf", "--mtp-dir"], true),
@@ -2949,23 +3192,95 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
         (&["--native"], true),
         (&["--native-dense-gguf"], true),
     ];
+    let first_non_empty = content
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let content_low = content.to_ascii_lowercase();
+    let is_bat_set_assign = |ll: &str| -> bool {
+        let Some(rest) = ll.strip_prefix("set ").or_else(|| ll.strip_prefix("set\t")) else {
+            return false;
+        };
+        let rest = rest.trim_start().trim_start_matches('"');
+        let Some((lhs, _)) = rest.split_once('=') else {
+            return false;
+        };
+        let lhs = lhs.trim();
+        !lhs.is_empty()
+            && !lhs.starts_with('-')
+            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let has_bat_markers = content_low.contains("@echo")
+        || content_low.contains("%~dp0")
+        || content.lines().any(|l| {
+            let ll = l.trim_start().to_ascii_lowercase();
+            is_bat_set_assign(&ll)
+                || ll.starts_with("cd /d ")
+                || ll.starts_with("rem ")
+                || ll == "rem"
+                || ll.starts_with("::")
+                || ll.starts_with("setlocal")
+                || ll == "pause"
+                || ll.starts_with("pause ")
+                || ll.starts_with("chcp ")
+                || ll.starts_with("call ")
+                || ll.contains(".exe")
+        });
+    let is_posix_sh = first_non_empty.starts_with("#!")
+        || content_low.contains("$(dirname ")
+        || (!has_bat_markers
+            && content.lines().any(|l| {
+                if is_script_comment(l) {
+                    return false;
+                }
+                let t = l.trim_start();
+                t.starts_with("export ")
+                    || t.starts_with("export\t")
+                    || t.starts_with("./")
+                    || t.starts_with("../")
+                    || t.contains(" ./")
+                    || t.contains(" ../")
+            }));
+    let esc_bat_pct = |s: &str| -> String { s.replace('%', "%%") };
+    let bat_needs_quote = |s: &str| -> bool {
+        s.contains(char::is_whitespace)
+            || s.chars()
+                .any(|c| matches!(c, '&' | '|' | '^' | '%' | '!' | '(' | ')' | ',' | ';' | '='))
+    };
     let format_abs_cli = |abs: &str, force_quote: bool| -> String {
-        let needs_quote = force_quote
-            || abs.contains(char::is_whitespace)
-            || abs.chars().any(|c| matches!(c, '&' | '|' | '^' | '%' | '!' | '(' | ')' | ',' | ';' | '='));
-        if !needs_quote {
-            return abs.to_string();
+        if is_posix_sh {
+            let needs_quote = force_quote
+                || abs.contains(char::is_whitespace)
+                || abs.chars().any(|c| {
+                    matches!(
+                        c,
+                        '$' | '`' | '"' | '\'' | '\\' | '&' | '|' | ';' | '(' | ')' | '<' | '>' | '*' | '?' | '[' | ']' | '!' | '#' | '='
+                    )
+                });
+            if needs_quote {
+                escape_sh_single(abs)
+            } else {
+                abs.to_string()
+            }
+        } else {
+            let safe = esc_bat_pct(abs);
+            let needs_quote = force_quote || bat_needs_quote(&safe);
+            if !needs_quote {
+                return safe;
+            }
+            // Windows 命令行中末尾 `\` 紧接 `"` 会转义闭合引号，需成对加倍
+            let trail_bs = safe.chars().rev().take_while(|&c| c == '\\').count();
+            let mut out_q = String::with_capacity(safe.len() + trail_bs + 4);
+            out_q.push('"');
+            out_q.push_str(&safe);
+            for _ in 0..trail_bs {
+                out_q.push('\\');
+            }
+            out_q.push('"');
+            out_q
         }
-        // Windows 命令行中末尾 `\` 紧接 `"` 会转义闭合引号，需成对加倍
-        let trail_bs = abs.chars().rev().take_while(|&c| c == '\\').count();
-        let mut out_q = String::with_capacity(abs.len() + trail_bs + 4);
-        out_q.push('"');
-        out_q.push_str(abs);
-        for _ in 0..trail_bs {
-            out_q.push('\\');
-        }
-        out_q.push('"');
-        out_q
     };
     let is_non_exec_line = |line: &str| -> bool {
         let low = line.trim_start().to_ascii_lowercase();
@@ -3092,15 +3407,14 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
             let low = trimmed.to_ascii_lowercase();
             // 2a. 工作目录切换：cd /d "%~dp0" / cd "%~dp0" / cd "$(dirname "$0")"
             if low == "cd /d \"%~dp0\"" || low == "cd /d %~dp0" || low == "cd /d \"%~dp0\\\"" {
-                replaced_line = Some(format!("cd /d \"{}\"", abs_src_dir));
-            } else if low == "cd \"%~dp0\""
-                || low == "cd %~dp0"
-                || low == "cd \"%~dp0\\\""
-                || low == "cd \"$(dirname \"$0\")\""
+                replaced_line = Some(format!("cd /d \"{}\"", esc_bat_pct(&abs_src_dir)));
+            } else if low == "cd \"%~dp0\"" || low == "cd %~dp0" || low == "cd \"%~dp0\\\"" {
+                replaced_line = Some(format!("cd \"{}\"", esc_bat_pct(&abs_src_dir)));
+            } else if low == "cd \"$(dirname \"$0\")\""
                 || low == "cd \"$(dirname -- \"$0\")\""
                 || low == "cd $(dirname \"$0\")"
             {
-                replaced_line = Some(format!("cd \"{}\"", abs_src_dir));
+                replaced_line = Some(format!("cd {}", escape_sh_single(&abs_src_dir)));
             }
             // 2b. 变量赋值行：
             // (i) 任意纯脚本目录变量赋值（如 set "DIR=%~dp0" / DIR="$(dirname "$0")"），避免未列举的新参数引用 %DIR% 时跑偏；
@@ -3133,10 +3447,11 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
                     if let Some((lhs, val)) = inner.split_once('=') {
                         let key_lhs = lhs.trim();
                         if is_valid_shell_ident(key_lhs) && is_dp0_rhs(val) {
-                            replaced_line = Some(if quoted || abs_src_dp0.contains(char::is_whitespace) {
-                                format!("set \"{}={}\"", key_lhs, abs_src_dp0)
+                            let safe_dp0 = esc_bat_pct(&abs_src_dp0);
+                            replaced_line = Some(if quoted || bat_needs_quote(&safe_dp0) {
+                                format!("set \"{}={}\"", key_lhs, safe_dp0)
                             } else {
-                                format!("set {}={}", key_lhs, abs_src_dp0)
+                                format!("set {}={}", key_lhs, safe_dp0)
                             });
                         }
                     }
@@ -3149,7 +3464,7 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
                     if let Some((lhs, val)) = assign_part.split_once('=') {
                         let key_lhs = lhs.trim();
                         if is_valid_shell_ident(key_lhs) && is_dirname_rhs(val) {
-                            replaced_line = Some(format!("{}{}=\"{}\"", export_pfx, key_lhs, abs_src_dir));
+                            replaced_line = Some(format!("{}{}={}", export_pfx, key_lhs, escape_sh_single(&abs_src_dir)));
                         }
                     }
                 }
@@ -3183,10 +3498,11 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
                         if let Some((lhs, val)) = inner.split_once('=') {
                             if lhs.trim().eq_ignore_ascii_case(key) {
                                 if let Some(abs) = resolve_if_relative(val, true) {
-                                    replaced_line = Some(if quoted || abs.contains(char::is_whitespace) {
-                                        format!("set \"{}={}\"", lhs.trim(), abs)
+                                    let safe_abs = esc_bat_pct(&abs);
+                                    replaced_line = Some(if quoted || bat_needs_quote(&safe_abs) {
+                                        format!("set \"{}={}\"", lhs.trim(), safe_abs)
                                     } else {
-                                        format!("set {}={}", lhs.trim(), abs)
+                                        format!("set {}={}", lhs.trim(), safe_abs)
                                     });
                                     break;
                                 }
@@ -3201,7 +3517,7 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
                         if let Some((lhs, val)) = assign_part.split_once('=') {
                             if lhs.trim().eq_ignore_ascii_case(key) {
                                 if let Some(abs) = resolve_if_relative(val, true) {
-                                    replaced_line = Some(format!("{}{}=\"{}\"", export_pfx, lhs.trim(), abs));
+                                    replaced_line = Some(format!("{}{}={}", export_pfx, lhs.trim(), escape_sh_single(&abs)));
                                     break;
                                 }
                             }
@@ -3234,11 +3550,7 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
                 if looks_rel_exe {
                     if let Some(abs) = resolve_if_relative(first_unquoted, true) {
                         if Path::new(&abs).is_file() {
-                            let formatted = if abs.contains(char::is_whitespace) || first_span.starts_with('"') {
-                                format!("\"{}\"", abs)
-                            } else {
-                                abs
-                            };
+                            let formatted = format_abs_cli(&abs, first_span.starts_with('"'));
                             replaced_line = Some(format!(
                                 "{}{}{}",
                                 lead_ws,
@@ -3780,7 +4092,9 @@ pub(in crate::script) fn canonical_q4_lite_model_name_for_custom_cfg(
         return None;
     }
     let args = json_arg_list(obj.get("args"));
-    let model_fname = flag_value(&args, "--model")
+    let user = json_arg_list(obj.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let model_fname = flag_value(&eff, "--model")
         .and_then(|p| {
             Path::new(&p)
                 .file_name()

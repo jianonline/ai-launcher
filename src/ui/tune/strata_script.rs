@@ -623,11 +623,18 @@ impl App {
                     },
                 );
 
-                let eff_shape = s
+                let has_known_family = s
                     .strata_series
                     .as_ref()
-                    .map(|si| si.shape.as_str())
-                    .unwrap_or("");
+                    .is_some_and(|si| si.cli_family.is_some());
+                let eff_shape = if has_known_family {
+                    s.strata_series
+                        .as_ref()
+                        .map(|si| si.shape.as_str())
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
                 let eff_tip = model_store::strata_effort_tooltip(eff_shape);
                 tune_row(
                     ui,
@@ -636,11 +643,15 @@ impl App {
                     i18n::t(eff_tip),
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            let cur_ef = model_store::normalize_effort_for_strata_shape(
-                                &p.effort,
-                                eff_shape,
-                            )
-                            .unwrap_or_default();
+                            let cur_ef = if has_known_family {
+                                model_store::normalize_effort_for_strata_shape(
+                                    &p.effort,
+                                    eff_shape,
+                                )
+                                .unwrap_or_default()
+                            } else {
+                                script::normalize_strata_effort_union(&p.effort)
+                            };
                             for &(v, l) in model_store::strata_effort_choices(eff_shape) {
                                 let label = if v.is_empty() { i18n::t(l) } else { l };
                                 if theme::pill(ui, label, cur_ef == v).clicked() {
@@ -761,9 +772,11 @@ impl App {
             sp.turbo = sp.turbo.trim().to_string();
             sp.thinking = sp.thinking.trim().to_string();
             sp.effort = match s.strata_series.as_ref() {
-                Some(si) => model_store::normalize_effort_for_strata_shape(&sp.effort, &si.shape)
-                    .unwrap_or_default(),
-                None => script::normalize_strata_effort_union(&sp.effort),
+                Some(si) if si.cli_family.is_some() => {
+                    model_store::normalize_effort_for_strata_shape(&sp.effort, &si.shape)
+                        .unwrap_or_default()
+                }
+                _ => script::normalize_strata_effort_union(&sp.effort),
             };
             sp
         };

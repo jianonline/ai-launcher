@@ -103,6 +103,44 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         .collect();
     let safe_name = safe_raw.trim_matches(|c| c == '-' || c == '.');
     let safe_name = if safe_name.is_empty() { "model" } else { safe_name };
+    let stem_win = safe_name
+        .split('.')
+        .next()
+        .unwrap_or(safe_name)
+        .trim_end()
+        .to_ascii_uppercase();
+    let is_win_reserved = matches!(
+        stem_win.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    let safe_name_buf;
+    let safe_name = if is_win_reserved {
+        safe_name_buf = format!("m_{}", safe_name);
+        safe_name_buf.as_str()
+    } else {
+        safe_name
+    };
     let ext = if is_win { "bat" } else { "sh" };
     let mut dst = dir.join(format!("{:02}-{}.{}", next_num, safe_name, ext));
     if dst.exists() {

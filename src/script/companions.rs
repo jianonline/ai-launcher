@@ -344,6 +344,10 @@ fn detect_family_in_text(text_low: &str) -> Option<String> {
         }
     }
     const FAMILIES: &[(&str, &str)] = &[
+        ("qwen3.8", "qwen3.8"),
+        ("qwen38", "qwen3.8"),
+        ("qwen3.6", "qwen3.6"),
+        ("qwen36", "qwen3.6"),
         ("qwen3.5", "qwen3.5"),
         ("qwen2.5", "qwen2.5"),
         ("qwen4", "qwen4"),
@@ -377,6 +381,7 @@ fn detect_family_in_text(text_low: &str) -> Option<String> {
         ("step3", "step"),
         ("step2", "step"),
         ("hunyuan", "hunyuan"),
+        ("hy4.1", "hunyuan"),
         ("hy4", "hunyuan"),
         ("muse-glimmer", "glimmer"),
         ("muse_glimmer", "glimmer"),
@@ -413,6 +418,12 @@ fn detect_family_in_text(text_low: &str) -> Option<String> {
             && ver.chars().any(|c| c.is_ascii_digit())
         {
             let joined = format!("{}{}", pair[0], ver);
+            if joined == "qwen36" {
+                return Some("qwen3.6".to_string());
+            }
+            if joined == "qwen38" {
+                return Some("qwen3.8".to_string());
+            }
             for &(pat, canon) in FAMILIES {
                 if pat.as_bytes().last().is_some_and(|b| b.is_ascii_digit())
                     && matches_with_boundary(&joined, pat)

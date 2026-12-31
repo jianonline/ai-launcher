@@ -522,6 +522,18 @@ impl App {
                             theme::chip(ui, i18n::t("q4_lite 包 · strata"), ok_col);
                         }
                     }
+                    if e.shape == "hy4"
+                        && e.programs.iter().any(|p| {
+                            let pl = p.to_ascii_lowercase();
+                            pl == "strata-hy4" || pl == "strata-hy4.exe"
+                        })
+                        && e.programs.iter().any(|p| {
+                            let pl = p.to_ascii_lowercase();
+                            pl == "strata-hy4-gguf" || pl == "strata-hy4-gguf.exe"
+                        })
+                    {
+                        theme::chip(ui, i18n::t("双引擎 · SQ + GGUF"), ok_col);
+                    }
                     if !e.component_id.is_empty() {
                         theme::chip(ui, &e.component_id, ui.visuals().weak_text_color());
                     }
@@ -735,9 +747,14 @@ impl App {
                     };
                     ui.label(egui::RichText::new(ins).strong().size(FONT_BODY));
                     ui.label(egui::RichText::new("→").weak().size(FONT_BODY));
-                    if se.offered.trim().is_empty() {
+                    let status_low = se.status.trim().to_ascii_lowercase();
+                    let non_installable = !status_low.is_empty()
+                        && !matches!(
+                            status_low.as_str(),
+                            "available" | "update-available" | "current" | "installed"
+                        );
+                    if se.offered.trim().is_empty() || non_installable {
                         let note_low = se.note.to_ascii_lowercase();
-                        let status_low = se.status.to_ascii_lowercase();
                         let is_withdrawn = status_low == "withdrawn" || note_low.contains("withdrawn");
                         let is_rollback = note_low.contains("rolled back") || note_low.contains("rollback");
                         let is_warn = is_withdrawn || is_rollback;

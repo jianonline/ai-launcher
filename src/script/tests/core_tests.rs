@@ -2075,7 +2075,7 @@ fn test_absolutize_imported_script_paths_handles_case_and_export() {
 
     let sh = "#!/usr/bin/env bash\nexport MODEL=demo.gguf\nllama-server -m \"$MODEL\"\n";
     let out_sh = absolutize_imported_script_paths(sh, &tmp);
-    assert!(out_sh.contains("export MODEL=\""), "{out_sh}");
+    assert!(out_sh.contains("export MODEL='"), "{out_sh}");
     assert!(out_sh.contains(tmp.file_name().unwrap().to_string_lossy().as_ref()), "{out_sh}");
 
     let _ = std::fs::remove_dir_all(&tmp);

@@ -14,10 +14,13 @@ pub(crate) fn is_killable_engine_proc(
     let cmd = cmdline.trim().to_ascii_lowercase();
 
     // 1. 若已知期望模型文件名且命令行明确加载了另一个不同的模型文件，则拒绝误杀
-    if let Some(stem) = expected_model_stem.map(str::trim).filter(|s| s.len() >= 3) {
+    if let Some(stem) = expected_model_stem
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 3)
+    {
         let stem_lc = stem.to_ascii_lowercase();
         let has_model_ext = cmd.contains(".gguf") || cmd.contains(".strata");
-        if has_model_ext && !cmd.contains(&stem_lc) {
+        if has_model_ext && !cmd_has_stem_boundary(&cmd, &stem_lc) {
             return false;
         }
     }
@@ -72,6 +75,32 @@ pub(crate) fn is_killable_engine_proc(
     }
 
     // 4. 其它非引擎进程名（如 nginx / node / postgres / java / explorer 等）一律不杀
+    false
+}
+
+/// 按路径/扩展名/参数边界匹配命令行中的模型或脚本 stem（避免 `"qwen"` 误命中 `"qwen-other.gguf"`）。
+pub(crate) fn cmd_has_stem_boundary(cmd: &str, stem: &str) -> bool {
+    if stem.is_empty() {
+        return false;
+    }
+    let is_sep = |c: char| {
+        c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '=' | ':' | '.')
+    };
+    let mut start = 0usize;
+    while let Some(rel) = cmd[start..].find(stem) {
+        let idx = start + rel;
+        let end = idx + stem.len();
+        let left_ok = cmd[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(is_sep);
+        let right_ok = cmd[end..].chars().next().is_none_or(is_sep);
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = cmd[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
+    }
     false
 }
 

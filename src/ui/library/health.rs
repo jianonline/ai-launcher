@@ -59,22 +59,7 @@ fn effective_model_port_num(m: &LlamaModel) -> Option<u16> {
 }
 
 fn strata_supports_kv_offload(m: &LlamaModel) -> bool {
-    if script::is_strata_file(&m.path) {
-        return false;
-    }
-    let arch = m.arch.trim().to_ascii_lowercase();
-    let name = m.name.trim().to_ascii_lowercase();
-    let path = m.path.trim().to_ascii_lowercase();
-    let any_has = |k: &str| arch.contains(k) || name.contains(k) || path.contains(k);
-    !(any_has("qwen4")
-        || any_has("nemochonk")
-        || any_has("glimmer")
-        || any_has("dsv41")
-        || any_has("deepseek41")
-        || any_has("deepseek-v4.1")
-        || any_has("hy4")
-        || any_has("ling32")
-        || any_has("ling-3.2"))
+    model_store::strata_supports_kv_offload(m)
 }
 
 pub(crate) fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
@@ -154,7 +139,7 @@ fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
             let parallel = m.params.parallel.trim().parse::<u64>().unwrap_or(1).max(1);
             let kv_unified = !is_strata && m.params.kv_unified.trim().eq_ignore_ascii_case("on");
             let kv_tag = if is_strata && m.params.kv.trim().is_empty() {
-                "int8"
+                model_store::strata_default_kv_tag(m)
             } else {
                 m.params.kv.trim()
             };
@@ -201,6 +186,13 @@ fn file_size_on_disk(raw: &str) -> u64 {
         .unwrap_or(0)
 }
 
+fn strata_drift_known_shape(m: &LlamaModel, cfg_path: &Path) -> Option<String> {
+    script::identify_strata_config(cfg_path)
+        .filter(|si| si.cli_family.is_some())
+        .map(|si| si.shape)
+        .or_else(|| model_store::known_strata_shape(m))
+}
+
 /// 对比模型库参数与关联 `strata-*.json` 是否发生漂移（ctx / kv / kv-resident / drafting / parallel）。
 pub(super) fn detect_strata_config_drift(
     m: &LlamaModel,
@@ -223,9 +215,9 @@ pub(super) fn detect_strata_config_drift(
     }
     let norm_strata_kv = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
         "f16" => "fp16".to_string(),
-        "f8_e4m3" => "fp8".to_string(),
-        "q8_0" | "k8v8" => "int8".to_string(),
-        "k4v4" | "int4" => "q4_0".to_string(),
+        "f8_e4m3" | "e4m3" => "fp8".to_string(),
+        "q8_0" | "k8v8" | "q8" => "int8".to_string(),
+        "k4v4" | "int4" | "q4" => "q4_0".to_string(),
         other => other.to_string(),
     };
     if !m.params.kv.trim().is_empty()
@@ -258,14 +250,19 @@ pub(super) fn detect_strata_config_drift(
     {
         diffs.push("thinking");
     }
-    let shape = script::identify_strata_model(m)
-        .map(|si| si.shape)
-        .unwrap_or_default();
-    let norm_m_eff =
-        model_store::normalize_effort_for_strata_shape(&m.params.reasoning_effort, &shape)
-            .unwrap_or_default();
-    let norm_sp_eff = model_store::normalize_effort_for_strata_shape(&sp.effort, &shape)
-        .unwrap_or_default();
+    let known_shape = strata_drift_known_shape(m, cfg_path);
+    let (norm_m_eff, norm_sp_eff) = match known_shape.as_deref() {
+        Some(shape) => (
+            model_store::normalize_effort_for_strata_shape(&m.params.reasoning_effort, shape)
+                .unwrap_or_default(),
+            model_store::normalize_effort_for_strata_shape(&sp.effort, shape)
+                .unwrap_or_default(),
+        ),
+        None => (
+            script::normalize_strata_effort_union(&m.params.reasoning_effort),
+            script::normalize_strata_effort_union(&sp.effort),
+        ),
+    };
     if !norm_m_eff.is_empty() && !norm_sp_eff.is_empty() && norm_m_eff != norm_sp_eff {
         diffs.push("effort");
     }
@@ -708,16 +705,17 @@ pub fn auto_fix_model_issue(
                     if !m.params.reasoning.trim().is_empty() {
                         sp.thinking = m.params.reasoning.trim().to_string();
                     }
-                    let shape = script::identify_strata_model(m)
-                        .map(|si| si.shape)
-                        .unwrap_or_default();
-                    if let Some(eff) = model_store::normalize_effort_for_strata_shape(
-                        &m.params.reasoning_effort,
-                        &shape,
-                    ) {
-                        if !eff.is_empty() {
-                            sp.effort = eff;
-                        }
+                    let known_shape = strata_drift_known_shape(m, &cfg_path);
+                    let eff = match known_shape.as_deref() {
+                        Some(shape) => model_store::normalize_effort_for_strata_shape(
+                            &m.params.reasoning_effort,
+                            shape,
+                        )
+                        .unwrap_or_default(),
+                        None => script::normalize_strata_effort_union(&m.params.reasoning_effort),
+                    };
+                    if !eff.is_empty() {
+                        sp.effort = eff;
                     }
                     if script::save_strata_params_to_config(&cfg_path, &sp).is_ok() {
                         invalidate_strata_cfg_companions_cache(&cfg_path);
@@ -1000,8 +998,15 @@ mod health_tests {
             ..Default::default()
         };
         te_m.params.reasoning = "on".into();
+        // 未知 shape 时保留 effort 并集：high 与 medium 不可混同（避免 Glimmer/DSV41 误判）
         te_m.params.reasoning_effort = "medium".into();
+        let unk_iss = detect_strata_config_drift(&te_m, &tmp_te)
+            .expect("未知 shape 下 medium/high 应视为 effort 漂移");
+        assert!(unk_iss.summary.contains("effort"));
+        // 已知不设 medium 档位的 shape（如 hy4）下，medium 规范化为 high，不应误报漂移
+        te_m.arch = "hy4".into();
         assert!(detect_strata_config_drift(&te_m, &tmp_te).is_none());
+        te_m.arch.clear();
         te_m.params.reasoning = "off".into();
         te_m.params.reasoning_effort = "low".into();
         let te_iss = detect_strata_config_drift(&te_m, &tmp_te).expect("应检出 thinking/effort 漂移");

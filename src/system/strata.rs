@@ -371,6 +371,10 @@ pub struct StrataShapeUpdate {
 
 impl StrataShapeUpdate {
     pub fn outdated(&self) -> bool {
+        let st = self.status.trim().to_ascii_lowercase();
+        if !st.is_empty() && st != "available" && st != "update-available" && st != "installed" {
+            return false;
+        }
         StrataLatest::version_outdated(&self.offered, &self.installed)
     }
 }
@@ -451,6 +455,11 @@ pub fn is_known_strata_arch(arch: &str) -> bool {
             | "inkling2_loop"
             | "hy4flash"
             | "hy_v4_flash"
+            | "hy4-flash"
+            | "hy4_flash"
+            | "hy4.1-flash"
+            | "hy4.1_flash"
+            | "hy4.1"
             | "hy4"
             | "ling32"
             | "dsv41"
@@ -999,6 +1008,11 @@ fn compute_strata_supported_archs() -> Vec<String> {
                     "hy4" => {
                         push_unique_arch(&mut set, "hy4flash");
                         push_unique_arch(&mut set, "hy_v4_flash");
+                        push_unique_arch(&mut set, "hy4-flash");
+                        push_unique_arch(&mut set, "hy4_flash");
+                        push_unique_arch(&mut set, "hy4.1-flash");
+                        push_unique_arch(&mut set, "hy4.1_flash");
+                        push_unique_arch(&mut set, "hy4.1");
                     }
                     _ => {}
                 }
@@ -1007,10 +1021,36 @@ fn compute_strata_supported_archs() -> Vec<String> {
                 }
             }
         }
-        let has_dsv41 = comp.join("engine-dsv41").is_dir()
-            || comp.parent().is_some_and(|p| p.join("engine-dsv41").is_dir());
-        if has_dsv41 {
-            push_unique_arch(&mut set, "dsv41");
+        let mut best_dsv41: Option<(Vec<u64>, Vec<u64>, String, std::path::PathBuf)> = None;
+        for dsv_dir in [
+            Some(comp.join("engine-dsv41")),
+            comp.parent().map(|p| p.join("engine-dsv41")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(rd) = std::fs::read_dir(&dsv_dir) {
+                for v in rd.flatten() {
+                    let Some(item) = inspect_strata_engine_dir(&v.path(), "dsv41") else {
+                        continue;
+                    };
+                    push_unique_arch(&mut set, "dsv41");
+                    push_unique_arch(&mut set, "deepseek41");
+                    let ver = version_sort_key(&item.version);
+                    let var_ver = version_sort_key(&item.variant);
+                    let key = (&ver, &var_ver, &item.variant);
+                    if best_dsv41
+                        .as_ref()
+                        .map(|(bv, bvv, bn, _)| key > (bv, bvv, bn))
+                        .unwrap_or(true)
+                    {
+                        best_dsv41 = Some((ver, var_ver, item.variant, std::path::PathBuf::from(item.path)));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, _, p)) = best_dsv41 {
+            collect_families_from_exe(&p, &mut set);
         }
     }
     set.sort();

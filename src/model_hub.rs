@@ -1002,7 +1002,9 @@ pub(crate) fn download_file_resumable(
     {
         return Err(crate::i18n::t("仅支持 HTTPS 下载链接").to_string());
     }
-    let part = PathBuf::from(format!("{}.part", dest.display()));
+    let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(".part");
+    let part = PathBuf::from(part_os);
     reject_symlink(dest)?;
     reject_symlink(&part)?;
     let is_gguf = dest
@@ -1040,8 +1042,7 @@ pub(crate) fn download_file_resumable(
             if !reuse_ok {
                 let _ = std::fs::remove_file(dest);
             } else {
-                let stale_part = PathBuf::from(format!("{}.part", dest.display()));
-                let _ = std::fs::remove_file(&stale_part);
+                let _ = std::fs::remove_file(&part);
                 {
                     let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
                     g.current_done = cur_sz;
@@ -1162,7 +1163,7 @@ pub(crate) fn download_file_resumable(
         if auth_cfg.is_some() {
             cmd.args(["--config", "-"]);
         }
-        cmd.args(["-o", &part.to_string_lossy(), "--", url]);
+        cmd.arg("-o").arg(&part).args(["--", url]);
         if let Some(p) = sanitize_proxy_env(proxy) {
             cmd.env_remove("ALL_PROXY")
                 .env_remove("all_proxy")
@@ -1591,7 +1592,9 @@ mod hub_tests {
             std::process::id(),
             tag
         ));
-        let part = PathBuf::from(format!("{}.part", dest.display()));
+        let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(".part");
+    let part = PathBuf::from(part_os);
         let bytes = b"GGUF\x03\x00\x00\x00payload";
         std::fs::write(&dest, bytes).unwrap();
         std::fs::write(&part, b"stale-part").unwrap();
@@ -1793,7 +1796,9 @@ mod hub_tests {
             std::process::id(),
             tag
         ));
-        let part = PathBuf::from(format!("{}.part", dest.display()));
+        let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(".part");
+    let part = PathBuf::from(part_os);
         std::fs::write(&part, b"abc").unwrap();
         // SHA-256("abc")
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

@@ -175,6 +175,9 @@ impl App {
         if self.chat_ui.last_auto_model_key.as_deref() == Some(mkey.as_str()) {
             self.chat_ui.last_auto_model_key = None;
         }
+        if self.chat_ui.synced_model_key.as_deref() == Some(mkey.as_str()) {
+            self.chat_ui.synced_model_key = None;
+        }
         let strata_is_target = self
             .strata_cache
             .lock()

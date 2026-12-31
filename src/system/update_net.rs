@@ -175,9 +175,23 @@ pub(super) fn parse_strata_feed_check(out: &str) -> Option<StrataLatest> {
     {
         return None;
     }
-    let val = parse_json_value(out.trim_start_matches('\u{FEFF}'));
+    let val = parse_json_value_matching(out.trim_start_matches('\u{FEFF}'), |v| {
+        let non_empty_str = |x: Option<&serde_json::Value>| {
+            x.and_then(|s| s.as_str()).is_some_and(|s| !s.trim().is_empty())
+        };
+        let eng_ok = non_empty_str(v.pointer("/engine/offered"))
+            || non_empty_str(v.pointer("/engine/offered/version"));
+        let app_ok = non_empty_str(v.pointer("/app/offered"))
+            || non_empty_str(v.pointer("/app/offered/version"));
+        let shapes_ok = v
+            .get("shape_engines")
+            .and_then(|x| x.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+        v.get("schema_version").is_some() && (eng_ok || app_ok || shapes_ok)
+    });
     let (engine_installed, engine_offered, control_installed, control_offered, app_offered, feed_sequence, shape_engines) =
-        if let Some(ref v) = val {
+        {
+            let v = val?;
             let s_opt = |x: Option<&serde_json::Value>| -> String {
                 x.and_then(|v| {
                     v.as_str()
@@ -187,8 +201,8 @@ pub(super) fn parse_strata_feed_check(out: &str) -> Option<StrataLatest> {
                 .trim()
                 .to_string()
             };
-            let eng_ins = s_opt(v.pointer("/engine/installed/version"));
-            let eng_off = s_opt(v.pointer("/engine/offered/version"));
+            let eng_ins = s_opt(v.pointer("/engine/installed"));
+            let eng_off = s_opt(v.pointer("/engine/offered"));
             let ctl_ins = s_opt(v.pointer("/control/installed"));
             let ctl_off = s_opt(v.pointer("/control/offered"));
             let app_off = s_opt(v.pointer("/app/offered"));
@@ -243,18 +257,6 @@ pub(super) fn parse_strata_feed_check(out: &str) -> Option<StrataLatest> {
                 })
                 .unwrap_or_default();
             (eng_ins, eng_off, ctl_ins, ctl_off, app_off, seq, shapes)
-        } else {
-            (
-                json_path_str(out, &["\"engine\"", "\"installed\"", "\"version\""])
-                    .unwrap_or_default(),
-                json_path_str(out, &["\"engine\"", "\"offered\"", "\"version\""])
-                    .unwrap_or_default(),
-                json_path_str(out, &["\"control\"", "\"installed\""]).unwrap_or_default(),
-                json_path_str(out, &["\"control\"", "\"offered\""]).unwrap_or_default(),
-                json_path_str(out, &["\"app\"", "\"offered\""]).unwrap_or_default(),
-                json_path_num(out, "\"sequence\"").unwrap_or(0),
-                Vec::new(),
-            )
         };
 
     if engine_offered.is_empty() && app_offered.is_empty() && shape_engines.is_empty() {
@@ -536,26 +538,41 @@ pub fn check_app_latest(token: Option<&str>) -> Option<AppUpdateInfo> {
     })
 }
 
-/// 从可能带杂项前后缀的文本中解析 JSON 对象（优先整段解析，失败时截取最外层 `{...}`）。
-pub(super) fn parse_json_value(json: &str) -> Option<serde_json::Value> {
+/// 从可能带杂项前后缀的文本中解析满足 `pred` 的 JSON 对象（流式读取，容忍前导 `{...}` 与尾部 `}` 日志）。
+pub(super) fn parse_json_value_matching(
+    json: &str,
+    pred: impl Fn(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
-        return Some(v);
+        if pred(&v) {
+            return Some(v);
+        }
     }
-    let b = json.rfind('}')?;
     let mut start = 0usize;
     let mut attempts = 0usize;
-    while attempts < 32 {
-        let Some(rel) = json[start..b].find('{') else {
+    while attempts < 64 {
+        let Some(rel) = json[start..].find('{') else {
             break;
         };
         let a = start + rel;
         attempts += 1;
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json[a..=b]) {
-            return Some(v);
+        let mut de = serde_json::Deserializer::from_str(&json[a..]).into_iter::<serde_json::Value>();
+        match de.next() {
+            Some(Ok(v)) => {
+                if pred(&v) {
+                    return Some(v);
+                }
+                start = a + de.byte_offset().max(1);
+            }
+            _ => start = a + 1,
         }
-        start = a + 1;
     }
     None
+}
+
+/// 从可能带杂项前后缀的文本中解析 JSON 对象（优先整段解析，失败时从 `{` 起流式读取首个完整 JSON 对象，容忍尾部日志含 `}`）。
+pub(super) fn parse_json_value(json: &str) -> Option<serde_json::Value> {
+    parse_json_value_matching(json, |_| true)
 }
 
 pub(super) fn find_json_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
@@ -584,6 +601,7 @@ pub(super) fn find_json_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&
 }
 
 /// 按 anchors 路径在 JSON 中逐层取值（兼容带引号的旧调用形式，如 `"\"engine\""`），返回字符串值。
+#[cfg(test)]
 pub(super) fn json_path_str(json: &str, anchors: &[&str]) -> Option<String> {
     let root = parse_json_value(json)?;
     let mut cur = &root;
@@ -595,6 +613,7 @@ pub(super) fn json_path_str(json: &str, anchors: &[&str]) -> Option<String> {
 }
 
 /// 在 JSON 中递归查找指定 key（兼容带引号形式）并返回 u64（feed 序号用）。
+#[cfg(test)]
 pub(super) fn json_path_num(json: &str, needle: &str) -> Option<u64> {
     let root = parse_json_value(json)?;
     let key = needle.trim().trim_matches('"');

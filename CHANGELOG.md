@@ -5,6 +5,58 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.19] - 2027-01-01
+
+### 简体中文
+
+#### Strata 0.2.47 适配与多轮深度审计修复
+- **Strata 0.2.47（Control / 引擎 `0.1.99`）适配 (`src/script/launch/direct.rs`, `src/script/tune/{strata_cfg,strata_series}.rs`, `src/system/strata.rs`, `src/ui/library/health.rs`, `src/ui/settings/engines.rs`, `src/ui/tune/model_strata.rs`, `lang/en.json`)**：
+  - **NemoChonk KV 与视觉**：新增 `bf16 / q8_0 / q4_0 / fp8` KV 格式与 `int8/q8`、`int4/q4`、`e4m3/f8_e4m3` 别名归一化；支持 `--no-vision` 识别与开关清理；识别 `.strata` v3.1 `architecture: "nemochonk_*"`；兼容 `#12332` 占位 `"drafting": "off"`（区分显式关闭与 `--mtp-dir` / `--mtp-gguf`）。
+  - **Hy4.1-Flash 双引擎与 Engram 量化**：补齐 `hy4.1-flash / hy4.1_flash / hy4.1` 架构与 `hy4_engram_quant` 识别；设置页同时检测到 `strata-hy4` 与 `strata-hy4-gguf` 时显示 `双引擎 · SQ + GGUF` 标签；导入路径绝对化补齐 `--conversation-spill-dir`；`engine-dsv41` 探测改为选取最新版本执行 `--families` 并注册 `dsv41 / deepseek41`。
+  - **Inkling-2 与提示文案**：`inkling2` 自动剥离不兼容的 `--prompt-cache-spread`；更新 KV（NemoChonk `0.2.47+` `q8_0/q4_0/fp8`）与视觉（全 GPU 弹性视觉，Qwen3.8-Flash-Next 保留 `<23 GB / Intel CPU`）提示文案；`lang/en.json` 新增 `双引擎 · SQ + GGUF` 等词条（共 2,416 键，0 重复，0 占位符错配）。
+- **多轮全仓深度审计修复（累计 12 轮只读审计收敛清零）**：
+  - **配置解析与脚本安全 (`src/script/tune/{strata_cfg,strata_series}.rs`, `src/script/launch/export.rs`, `src/script/companions.rs`)**：
+    - 统一 `cfg_arch_lower` 跳过空/`null` `"arch"` 回退 `"architecture"`，覆盖全部 `strata_cfg_is_*_engine` 谓词及 `default_ctx_flag` / `default_kv_flag`（补齐 `qwen4_moe` 与缺省 `arch` 的 Qwen4 `.strata` 兜底）。
+    - `load_strata_vision_from_config` 新增 `flag_value_last` 并按 `user_args` 最后出现顺序判定 `--no-vision` / `--vision`（含裸开关）/ `--vision-mode` / `--vision-shard` / `--mmproj`；`save_strata_vision_to_config` 统一以 `eff_enabled` 写入 `ui_vision_enabled` / `ui_vision_device` / `vision` 对象并同步 `own_gguf_files.mmproj`。
+    - `absolutize_imported_script_paths` 改用平台区分转义（POSIX 单引号 `escape_sh_single`；`.bat` `%`→`%%` 并补齐 `& | ^ ! ( ) , ; =` 引号），收紧 `is_posix_sh` / `has_bat_markers`（剥离 UTF-8 BOM、跳过注释、区分 `set <ident>=` 与 `set -euo pipefail`）；`export.rs` 拦阻 Windows 保留设备名。
+    - `strata_series.rs` 消除 `q4_lite` 父目录与 `qwen4-35b-a3b` 对其它家族的误抢占，补齐 Glimmer / DSV41 hint 键与 `deepseek41`；`companions.rs` 补齐 `qwen3.8` / `qwen38`、`qwen3.6` / `qwen36`、`hy4.1`。
+    - `idle_unload_s` 保留 CLI `--idle-unload` 与顶层非 60s 倍数秒级精度；清除 CLI `--drafting off` 同步清理 `qwen4_mtp_mode: "off"`，并支持大小写不敏感 `supports_top_drafting`；验证失败前不再误清已有配置值。
+  - **进程生命周期、路由与更新器 (`src/script/process.rs`, `src/script/launch/stop.rs`, `src/router.rs`, `src/system/{strata,update_net}.rs`, `src/update.rs`, `src/model_hub.rs`)**：
+    - `kill_recorded_port_owner` 区分 `pid_was_ours`：确认自有 PID 时不再拿显示名/脚本名误拦孤儿进程清理；否则仅在命令行非空且满足字符边界匹配（`cmd_has_stem_boundary`、`chars().count() >= 3`）时动手。
+    - `router.rs` `prune_dead_active` 加 `launch_lock.try_lock()` 与 `in_flight` `SeqCst` / `generation` 双检；chunked `raw_limit` 计入分块头与 trailer 开销；`nemochonk` 全路径统一剥离 `enable_thinking: false` 并清理空的 `chat_template_kwargs: {}`。
+    - `update.rs` 修复 `zip_safe()` 的 `&&` 短路、macOS 无 CLT 弹窗规避与 `unzip -Z -l` fail-closed，修复 `is_curl_range_retryable` 在续传重试期间误禁 416 回退，并用 `verified_part_hash` 避免重复 SHA-256；`model_hub.rs` 改为无损 `OsString` `.part` 路径并直传 `cmd.arg("-o").arg(&part)`。
+    - `update_net.rs` 新增 `parse_json_value_matching`（流式跳过前导 `{...}` 噪声与桩对象，容忍尾部 `}` 日志，统一支持 `/engine/offered` 与 `/app/offered` 字符串/对象）；`StrataShapeUpdate::outdated()` 与设置页徽章对齐 `non_installable` 与 `installed` 状态。
+  - **模型库、健康体检、缓存与 UI (`src/model_store.rs`, `src/ui/library/{health,mod}.rs`, `src/ui/helpers/cache.rs`, `src/ui/panels/{chat,model_detail,script_detail,sidebar_actions}.rs`, `src/ui/tune/{model_strata,strata_script}.rs`)**：
+    - 抽出 `model_store::strata_default_kv_tag` 与 `strata_supports_kv_offload` 统一多处口径；`strata_drift_known_shape` 在 `detect_strata_config_drift` 与 `auto_fix_model_issue` 之间共享，未知 shape 保留 `effort` 并集避免误折叠与死循环。
+    - 新增异步 `strata_cfg_effort_shape_cached`（区分 `Some("")` 与 `None`），消除 `model_strata.rs` 每帧读盘并统一绑定 `matched_cfg` / `cfg_path` 防止跨模型残留 `self.strata_cfg_path`；重命名/删除同步维护 `chat_ui.synced_model_key`；补齐 `cache.rs` 全部路径缓存键 `norm_path_cmp` 归一化。
+  - 新增/扩展回归测试（`cargo test --offline --bin ai-launcher`: **480 passed / 0 failed / 1 ignored**，`cargo clippy --offline --all-targets -- -D warnings`: 0 警告）。
+
+### English
+
+#### Strata 0.2.47 Adaptation & Multi-Round Deep Audit Fixes
+- **Strata 0.2.47 (Control / engine `0.1.99`) Adaptation (`src/script/launch/direct.rs`, `src/script/tune/{strata_cfg,strata_series}.rs`, `src/system/strata.rs`, `src/ui/library/health.rs`, `src/ui/settings/engines.rs`, `src/ui/tune/model_strata.rs`, `lang/en.json`)**:
+  - **NemoChonk KV & Vision**: Added `bf16 / q8_0 / q4_0 / fp8` KV handling and `int8/q8`, `int4/q4`, `e4m3/f8_e4m3` normalization; recognized/cleared `--no-vision`; handled `.strata` v3.1 `architecture: "nemochonk_*"`; handled `#12332` placeholder `"drafting": "off"` (distinguishing explicit off and `--mtp-dir` / `--mtp-gguf`).
+  - **Hy4.1-Flash Dual Engine & Engram Quant**: Added `hy4.1-flash / hy4.1_flash / hy4.1` and `hy4_engram_quant` recognition; surfaced `Dual engine · SQ + GGUF` chip only when both `strata-hy4` and `strata-hy4-gguf` are present; absolutized `--conversation-spill-dir` on import; probed only the latest `engine-dsv41` executable for `--families` and registered `dsv41 / deepseek41`.
+  - **Inkling-2 & Hints**: Stripped incompatible `--prompt-cache-spread` on `inkling2`; updated KV (NemoChonk `0.2.47+` `q8_0/q4_0/fp8`) and Vision (all-GPU elastic vision, keeping Qwen3.8-Flash-Next `<23 GB / Intel CPU`) hints; updated `lang/en.json` (2,416 keys, 0 duplicates, 0 placeholder mismatches).
+- **Multi-Round Deep Audit Fixes (12 read-only audit passes to convergence)**:
+  - **Config Parsing & Script Safety (`src/script/tune/{strata_cfg,strata_series}.rs`, `src/script/launch/export.rs`, `src/script/companions.rs`)**:
+    - Added `cfg_arch_lower` skipping empty/`null` `"arch"` to fall back to `"architecture"` across all `strata_cfg_is_*_engine` predicates, `default_ctx_flag`, and `default_kv_flag` (including `qwen4_moe` and arch-less Qwen4 `.strata` fallback).
+    - Added `flag_value_last` and last-seen precedence across `--no-vision`, bare/valued `--vision`, `--vision-mode`, `--vision-shard`, and `--mmproj` in `load_strata_vision_from_config`; unified `eff_enabled` across `save_strata_vision_to_config` (`ui_vision_enabled`, `ui_vision_device`, `vision` object creation, and `own_gguf_files.mmproj`).
+    - Made `absolutize_imported_script_paths` platform-aware (POSIX single-quoted `escape_sh_single`; `.bat` `%`→`%%` with `& | ^ ! ( ) , ; =` quoting) and tightened `is_posix_sh` / `has_bat_markers` (UTF-8 BOM stripping, comment skipping, `set <ident>=` vs `set -euo pipefail`); prefixed Windows reserved device names in `export.rs`.
+    - Prevented `q4_lite` parent-dir and `qwen4-35b-a3b` hijacking in `strata_series.rs`, aligned Glimmer/DSV41 hint keys and `deepseek41`; added `qwen3.8`/`qwen38`, `qwen3.6`/`qwen36`, and `hy4.1` in `companions.rs`.
+    - Preserved non-60s-multiple `idle_unload_s` from CLI `--idle-unload` and top-level keys; cleared `qwen4_mtp_mode: "off"` when clearing CLI `--drafting off`, with case-insensitive `supports_top_drafting`; validated config values before clearing existing keys.
+  - **Process Lifecycle, Router & Updater (`src/script/process.rs`, `src/script/launch/stop.rs`, `src/router.rs`, `src/system/{strata,update_net}.rs`, `src/update.rs`, `src/model_hub.rs`)**:
+    - Fixed `kill_recorded_port_owner` so confirmed owned PIDs never false-skip renamed models/scripts, while `!pid_was_ours` requires non-empty cmdline and `cmd_has_stem_boundary` with `chars().count() >= 3`.
+    - Hardened `router.rs` `prune_dead_active` with `launch_lock.try_lock()`, `SeqCst` `in_flight`, and `generation` checks; accounted for chunk overhead/trailers in chunked `raw_limit`; consistently stripped `enable_thinking: false` and empty `chat_template_kwargs: {}` on `nemochonk`.
+    - Fixed `update.rs` `zip_safe()` `&&` chaining, macOS CLT stub avoidance, and fail-closed `unzip -Z -l`; fixed `is_curl_range_retryable` to keep working while resume is active; tracked `verified_part_hash` to avoid double SHA-256; switched `model_hub.rs` `.part` paths and `curl -o` args to lossless `OsString`.
+    - Added `parse_json_value_matching` in `update_net.rs` to tolerate leading `{...}` stubs and trailing `}` logs (supporting string/object `/engine/offered` and `/app/offered`); aligned `StrataShapeUpdate::outdated()` and engine UI badges on non-installable and `installed` statuses.
+  - **Store, Health, Cache & UI (`src/model_store.rs`, `src/ui/library/{health,mod}.rs`, `src/ui/helpers/cache.rs`, `src/ui/panels/{chat,model_detail,script_detail,sidebar_actions}.rs`, `src/ui/tune/{model_strata,strata_script}.rs`)**:
+    - Centralized `model_store::strata_default_kv_tag` and `strata_supports_kv_offload`; shared `strata_drift_known_shape` between `detect_strata_config_drift` and `auto_fix_model_issue`, preserving effort union on unknown shapes.
+    - Added async `strata_cfg_effort_shape_cached` (preserving `Some("")` vs `None`), eliminating per-frame disk I/O in `model_strata.rs` and binding lookups to `matched_cfg`/`cfg_path` instead of stale `self.strata_cfg_path`; synced `chat_ui.synced_model_key` across rename/delete/switch paths; completed `norm_path_cmp` normalization across remaining `cache.rs` path caches.
+  - Added/expanded regression tests (`cargo test --offline --bin ai-launcher`: **480 passed / 0 failed / 1 ignored**, `cargo clippy --offline --all-targets -- -D warnings`: 0 warnings).
+
+---
+
 ## [v1.5.18] - 2026-12-30
 
 ### 简体中文

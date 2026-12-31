@@ -334,6 +334,7 @@ pub fn download_asset(
     if !dest.exists() {
         let _ = discard_corrupt_part_magic(&part);
     }
+    let mut verified_part_hash: Option<bool> = None;
     if !dest.exists() {
         // 两端都用 curl：Windows 10 1803+ 自带 System32\curl.exe，且 curl 会
         // 正确读取 HTTPS_PROXY 环境变量。公开 Release 资产下载不附加认证头，
@@ -409,11 +410,15 @@ pub fn download_asset(
                     continue;
                 }
                 if let Some(digest) = trimmed_digest {
-                    if let Err(e) = verify_file_sha256(&part, digest) {
-                        let _ = std::fs::remove_file(&part);
-                        disable_resume = true;
-                        last_err = e;
-                        continue;
+                    match verify_file_sha256(&part, digest) {
+                        Ok(checked) => verified_part_hash = Some(checked),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&part);
+                            disable_resume = true;
+                            verified_part_hash = None;
+                            last_err = e;
+                            continue;
+                        }
                     }
                 }
                 reject_symlink(&part)?;
@@ -430,7 +435,11 @@ pub fn download_asset(
                 }
             } else {
                 let detail = out.trim();
-                let range_err = crate::model_hub::is_curl_range_retryable(0, None, detail);
+                let range_err = crate::model_hub::is_curl_range_retryable(
+                    if !disable_resume { 0 } else { 1 },
+                    None,
+                    detail,
+                );
                 let oversized = expected_size
                     .filter(|&n| n > 0)
                     .is_some_and(|want| {
@@ -478,7 +487,11 @@ pub fn download_asset(
     }
     let mut hash_skipped = false;
     if let Some(digest) = trimmed_digest {
-        match verify_file_sha256(dest, digest) {
+        let hash_res = match verified_part_hash {
+            Some(checked) => Ok(checked),
+            None => verify_file_sha256(dest, digest),
+        };
+        match hash_res {
             Ok(true) => {}
             Ok(false) => {
                 // 缺哈希工具/摘要异常：仅当大小校验确实执行过才兜底放行
@@ -559,13 +572,14 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
 
     if tmp_s.to_ascii_lowercase().ends_with(".zip") {
         let zip_check = "zip_safe() { \
-            if command -v python3 >/dev/null 2>&1; then \
+            if ( [ \"$(uname)\" != \"Darwin\" ] || xcode-select -p >/dev/null 2>&1 ) && command -v python3 >/dev/null 2>&1 && python3 -c 'import zipfile' >/dev/null 2>&1; then \
               python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); bad=any((not i.filename) or i.filename.startswith((\"/\",\"\\\\\")) or (len(i.filename)>=2 and i.filename[1]==\":\" and i.filename[0].isalpha()) or (\"..\" in i.filename.replace(\"\\\\\",\"/\").split(\"/\")) or (((i.external_attr>>16)&0o170000)==0o120000) for i in z.infolist()); sys.exit(1 if bad else 0)' \"$1\" 2>/dev/null; \
             elif command -v unzip >/dev/null 2>&1; then \
               _zl=$(unzip -Z -1 \"$1\" 2>/dev/null) || return 1; \
               [ -n \"$_zl\" ] || return 1; \
-              ! printf '%s\\n' \"$_zl\" | grep -qE '^(/|\\\\|[A-Za-z]:)|(^|[/\\\\])\\.\\.([/\\\\]|$)'; \
-              ! unzip -Z -l \"$1\" 2>/dev/null | grep -qE '^l'; \
+              _zll=$(unzip -Z -l \"$1\" 2>/dev/null) || return 1; \
+              ! printf '%s\\n' \"$_zl\" | grep -qE '^(/|\\\\|[A-Za-z]:)|(^|[/\\\\])\\.\\.([/\\\\]|$)' && \
+              ! printf '%s\\n' \"$_zll\" | grep -qE '^l'; \
             else \
               return 1; \
             fi; \

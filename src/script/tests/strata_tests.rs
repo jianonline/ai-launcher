@@ -3255,3 +3255,437 @@ fn test_strata_0246_kv_resident_hy4_qwen4_and_companions() {
 
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn test_strata_0247_adaptation() {
+    let td = std::env::temp_dir().join(format!(
+        "ai_launcher_strata0247_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+
+    // 1. Hy4.1-Flash 双二进制 strata-hy4-gguf 识别 + hy4_engram_quant / arch=hy4.1-flash 默认 --kv
+    let hy_gguf_info = identify_strata_series_from_fields(
+        "hy4.1-flash",
+        "components/shapes/hy4/engine/0.1.99/strata-hy4-gguf.exe",
+        "Hy4.1-flash-GSQ-RCO-IQ2_XXS",
+        &td.join("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf").display().to_string(),
+    )
+    .expect("should identify strata-hy4-gguf");
+    assert_eq!(hy_gguf_info.shape, "hy4");
+    assert_eq!(hy_gguf_info.component, "strata-hy4");
+    assert_eq!(hy_gguf_info.cli_build, Some("GSQ-RCO-IQ2_XXS"));
+
+    let hy_cfg = td.join("strata-hy4-iq4.json");
+    std::fs::write(
+        &hy_cfg,
+        serde_json::json!({
+            "exe": "strata-hy4-gguf.exe",
+            "arch": "hy4.1-flash",
+            "hy4_engram_quant": "iq4_nl",
+            "args": ["--model", "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hp = StrataTuneParams {
+        kv: "int8".into(),
+        ..Default::default()
+    };
+    let ignored = save_strata_params_to_config(&hy_cfg, &hp).unwrap();
+    assert!(ignored.is_empty(), "hy4.1-flash 应默认识别 --kv: {ignored:?}");
+    let hy_saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hy_cfg).unwrap()).unwrap();
+    assert_eq!(hy_saved["hy4_engram_quant"].as_str(), Some("iq4_nl"));
+    let hy_user: Vec<&str> = hy_saved["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(hy_user.windows(2).any(|w| w == ["--kv", "int8"]), "{hy_user:?}");
+
+    // 2. Hy4.1-Flash 可选 33.2 GiB IQ4_NL Engram 伴生发现与 RAM 查表判定
+    let hy_model = td.join("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf");
+    let hy_engram_iq4 = td.join("Hy4.1-flash-Engram-IQ4_NL.gguf");
+    std::fs::write(&hy_model, b"m").unwrap();
+    std::fs::write(&hy_engram_iq4, b"e").unwrap();
+    assert!(crate::script::is_ram_table_companion_path(&hy_engram_iq4.display().to_string()));
+    let comps = crate::script::companions::find_model_companions_in_dirs(&hy_model.display().to_string(), &[]);
+    assert!(
+        comps
+            .engram
+            .as_deref()
+            .is_some_and(|p| p.ends_with("Hy4.1-flash-Engram-IQ4_NL.gguf")),
+        "应发现 IQ4_NL Engram 伴生文件: {comps:?}"
+    );
+
+    // 3. NemoChonk 0.2.47+ KV 透传与归一化（bf16 / q8_0 / q4_0 / fp8）
+    let mut nm = crate::model_store::LlamaModel {
+        name: "NemoChonk-Nano-95B-A7B-Compact".into(),
+        path: td.join("NemoChonk-Compact.strata").display().to_string(),
+        arch: "nemochonk".into(),
+        engine: "strata".into(),
+        ..Default::default()
+    };
+    for (raw, expected) in [
+        ("bf16", "bf16"),
+        ("q8_0", "q8_0"),
+        ("q4_0", "q4_0"),
+        ("fp8", "fp8"),
+        ("int8", "q8_0"),
+        ("q8", "q8_0"),
+        ("int4", "q4_0"),
+        ("q4", "q4_0"),
+        ("e4m3", "fp8"),
+        ("f8_e4m3", "fp8"),
+    ] {
+        nm.params.kv = raw.into();
+        let args = crate::script::launch::build_strata_direct_args_with_key(&nm, "8192", false, "");
+        assert!(
+            args.windows(2).any(|w| w == ["--kv", expected]),
+            "NemoChonk raw={raw} 应归一化为 {expected}: {args:?}"
+        );
+    }
+
+    // 4. NemoChonk Metal 0.2.47+ --no-vision 读取与重开视觉清理
+    let nm_vis = td.join("Vision.strata");
+    std::fs::write(&nm_vis, b"v").unwrap();
+    let nm_cfg = td.join("strata-nemochonk-metal.json");
+    std::fs::write(
+        &nm_cfg,
+        serde_json::json!({
+            "exe": "component:strata-nemochonk",
+            "arch": "nemochonk",
+            "backend": "metal",
+            "args": ["--model", "NemoChonk-Compact.strata", "--no-vision"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let nm_v_off = load_strata_vision_from_config(&nm_cfg).unwrap();
+    assert!(!nm_v_off.enabled, "--no-vision 应识别为关闭视觉: {nm_v_off:?}");
+    save_strata_vision_to_config(
+        &nm_cfg,
+        &StrataVisionConfig {
+            enabled: true,
+            mmproj: nm_vis.display().to_string(),
+            gpu: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let nm_v_on: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&nm_cfg).unwrap()).unwrap();
+    let nm_args: Vec<&str> = nm_v_on["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!nm_args.contains(&"--no-vision"), "重开视觉应清除 --no-vision: {nm_args:?}");
+    assert_eq!(nm_v_on["nemochonk_vision_device"].as_str(), Some("cpu"));
+    assert_eq!(nm_v_on["nemochonk_vision"].as_str(), Some(nm_vis.to_str().unwrap()));
+
+    // 5. absolutize_imported_script_paths 绝对化 --conversation-spill-dir（存在才转，off 不动）
+    let spill_dir = td.join("spill");
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let bat_spill = "@echo off\r\nstrata.exe --conversation-spill-dir \"spill\"\r\n";
+    let abs_spill = absolutize_imported_script_paths(bat_spill, &td);
+    let spill_tok = abs_spill
+        .split("--conversation-spill-dir ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or("")
+        .trim_matches('"');
+    assert!(std::path::Path::new(spill_tok).is_absolute(), "{abs_spill}");
+    let bat_spill_off = "@echo off\r\nstrata.exe --conversation-spill-dir off\r\n";
+    assert!(absolutize_imported_script_paths(bat_spill_off, &td).contains("--conversation-spill-dir off"));
+
+    // 6. Round 2 回归：is_known_strata_arch / engine_for_arch 支持 hy4.1-flash 等别名
+    for arch in ["hy4-flash", "hy4_flash", "hy4.1-flash", "hy4.1_flash", "hy4.1"] {
+        assert!(crate::system::is_known_strata_arch(arch), "is_known_strata_arch({arch}) 应为 true");
+        assert_eq!(crate::script::engine_for_arch(arch), "strata");
+    }
+
+    // 7. Round 2 回归：NemoChonk v3.1 `architecture` 键 & 路径子串不误判引擎家族
+    let nm_v31 = td.join("strata-v31.json");
+    std::fs::write(
+        &nm_v31,
+        serde_json::json!({
+            "exe": "D:/nemochonk-test/strata.exe",
+            "architecture": "nemochonk_mistral5_nano_95b_a7b",
+            "args": ["--model", "NemoChonk-Compact.strata"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let nm_v31_si = identify_strata_config(&nm_v31).expect("should detect architecture=nemochonk_*");
+    assert_eq!(nm_v31_si.shape, "nemochonk");
+
+    let q4_in_nemo_dir = identify_strata_series_from_fields(
+        "qwen4exp",
+        r"D:\nemochonk-test\glimmer\strata.exe",
+        "Qwen4-35B-A3B",
+        r"D:\models\qwen4.gguf",
+    )
+    .expect("should ignore parent dir substrings");
+    assert_eq!(q4_in_nemo_dir.shape, "q4_lite");
+
+    let hy_hint_cfg = td.join("strata-custom-eng.json");
+    std::fs::write(
+        &hy_hint_cfg,
+        serde_json::json!({
+            "exe": "component:strata",
+            "hy4_engram_quant": "iq4_nl",
+            "args": ["--model", "custom.gguf"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hy_hint_si = identify_strata_config(&hy_hint_cfg).expect("should detect hy4_engram_quant hint");
+    assert_eq!(hy_hint_si.shape, "hy4");
+
+    // 8. Round 2 回归：NemoChonk #12332 占位 "drafting": "off" + DMTP-5 & KV 别名归一化/拒绝
+    let nm_ph_cfg = td.join("strata-nemo-ph.json");
+    std::fs::write(
+        &nm_ph_cfg,
+        serde_json::json!({
+            "exe": "component:strata-nemochonk",
+            "arch": "nemochonk",
+            "drafting": "off",
+            "nemochonk_dmtp5": "DMTP5.strata",
+            "args": ["--model", "NemoChonk-Compact.strata"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let nm_ph_p = load_strata_params_from_config(&nm_ph_cfg).unwrap();
+    assert_eq!(nm_ph_p.drafting, "", "DMTP-5 已启用时不应把占位 drafting=off 当作显式关闭");
+
+    let nm_kv_save = save_strata_params_to_config(
+        &nm_ph_cfg,
+        &StrataTuneParams {
+            kv: "f8_e4m3".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(nm_kv_save.is_empty(), "{nm_kv_save:?}");
+    let nm_kv_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&nm_ph_cfg).unwrap()).unwrap();
+    let nm_kv_user: Vec<&str> = nm_kv_v["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(nm_kv_user.windows(2).any(|w| w == ["--kv", "fp8"]), "{nm_kv_user:?}");
+
+    let nm_kv_bad = save_strata_params_to_config(
+        &nm_ph_cfg,
+        &StrataTuneParams {
+            kv: "k8v4".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(nm_kv_bad.iter().any(|s| s.contains("KV")), "不支持的 k8v4 应报忽略: {nm_kv_bad:?}");
+
+    // 9. Round 2 回归：NemoChonk Metal 关闭视觉写入 --no-vision
+    save_strata_vision_to_config(
+        &nm_cfg,
+        &StrataVisionConfig {
+            enabled: false,
+            mmproj: nm_vis.display().to_string(),
+            gpu: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let nm_v_off2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&nm_cfg).unwrap()).unwrap();
+    let nm_args2: Vec<&str> = nm_v_off2["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(nm_args2.contains(&"--no-vision"), "Metal 关闭视觉应写入 --no-vision: {nm_args2:?}");
+
+    // 10. 3-pass audit regressions
+    // H1: Unix zip_safe() chains path-traversal check with &&
+    let sh_upd = crate::update::build_unix_update_script(1234, "/tmp/app.zip", "/tmp/ai-launcher");
+    assert!(sh_upd.contains("grep -qE '^(/|\\\\|[A-Za-z]:)|(^|[/\\\\])\\.\\.([/\\\\]|$)' &&"), "{sh_upd}");
+
+    // H3: parent dir containing q4_lite must not hijack NemoChonk
+    let nemo_in_q4 = identify_strata_series_from_fields(
+        "nemochonk",
+        "strata-nemochonk.exe",
+        "NemoChonk-Compact",
+        r"D:\models\q4_lite\NemoChonk-Compact.strata",
+    )
+    .expect("should identify nemochonk");
+    assert_eq!(nemo_in_q4.shape, "nemochonk");
+
+    // H4/H5: hint-only Glimmer strips incompatible flags; NemoChonk v3.1 gets --ctx & --kv; hy4_engram_quant gets --kv
+    let gl_hint = td.join("strata-gl-hint.json");
+    std::fs::write(
+        &gl_hint,
+        serde_json::json!({
+            "exe": "component:strata",
+            "glimmer_mmproj": "mm.gguf",
+            "args": ["--model", "m.gguf", "--kv-resident", "8192", "--prompt-cache-spread"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(!strata_config_args_are_compatible(&gl_hint));
+    assert!(repair_incompatible_strata_config_args(&gl_hint));
+    let gl_rep: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&gl_hint).unwrap()).unwrap();
+    let gl_args: Vec<&str> = gl_rep["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!gl_args.contains(&"--kv-resident") && !gl_args.contains(&"--prompt-cache-spread"), "{gl_args:?}");
+
+    let nm_v31_ignored = save_strata_params_to_config(
+        &nm_v31,
+        &StrataTuneParams {
+            context: "64k".into(),
+            kv: "int4".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(nm_v31_ignored.is_empty(), "{nm_v31_ignored:?}");
+    let nm_v31_saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&nm_v31).unwrap()).unwrap();
+    let nm_v31_user: Vec<&str> = nm_v31_saved["user_args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(nm_v31_user.windows(2).any(|w| w == ["--ctx", "65536"]), "{nm_v31_user:?}");
+    assert!(nm_v31_user.windows(2).any(|w| w == ["--kv", "q4_0"]), "{nm_v31_user:?}");
+
+    // H6: paired user_args overrides win (--no-kv-grow over --kv-grow; --vision over --no-vision)
+    let pair_cfg = td.join("strata-pairs.json");
+    std::fs::write(
+        &pair_cfg,
+        serde_json::json!({
+            "exe": "component:strata",
+            "arch": "qwen4exp",
+            "args": ["--model", "m.gguf", "--kv-grow", "--no-vision"],
+            "user_args": ["--no-kv-grow", "--vision", nm_vis.display().to_string()]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(!load_strata_extra_from_config(&pair_cfg).unwrap().kv_grow);
+    assert!(load_strata_vision_from_config(&pair_cfg).unwrap().enabled);
+
+    // M1 & L3: explicit NemoChonk drafting=off persists across reload; idle_unload_s=90 stays 90
+    let nm_exp_cfg = td.join("strata-nm-exp.json");
+    std::fs::write(
+        &nm_exp_cfg,
+        serde_json::json!({
+            "exe": "component:strata-nemochonk",
+            "arch": "nemochonk",
+            "nemochonk_dmtp5": "DMTP5.strata",
+            "idle_unload_s": 90,
+            "args": ["--model", "NemoChonk-Compact.strata"],
+            "user_args": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let nm_l = load_strata_params_from_config(&nm_exp_cfg).unwrap();
+    assert_eq!(nm_l.idle_unload, "2");
+    let _ = save_strata_params_to_config(
+        &nm_exp_cfg,
+        &StrataTuneParams {
+            drafting: "off".into(),
+            idle_unload: "2".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let nm_r = load_strata_params_from_config(&nm_exp_cfg).unwrap();
+    assert_eq!(nm_r.drafting, "off");
+    let nm_exp_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&nm_exp_cfg).unwrap()).unwrap();
+    assert_eq!(nm_exp_v["idle_unload_s"].as_u64(), Some(90));
+
+    // M5: invalid kv/thinking preserves existing config instead of clearing
+    let keep_cfg = td.join("strata-keep-invalid.json");
+    std::fs::write(
+        &keep_cfg,
+        serde_json::json!({
+            "exe": "component:strata-nemochonk",
+            "arch": "nemochonk",
+            "thinking": "on",
+            "args": ["--model", "NemoChonk-Compact.strata"],
+            "user_args": ["--kv", "q8_0"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let keep_ign = save_strata_params_to_config(
+        &keep_cfg,
+        &StrataTuneParams {
+            kv: "k8v4".into(),
+            thinking: "bogus".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(keep_ign.len() >= 2, "{keep_ign:?}");
+    let keep_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&keep_cfg).unwrap()).unwrap();
+    assert_eq!(keep_v["thinking"].as_str(), Some("on"));
+    let keep_user: Vec<&str> = keep_v["user_args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(keep_user.windows(2).any(|w| w == ["--kv", "q8_0"]), "{keep_user:?}");
+
+    // M10: StrataShapeUpdate::outdated() respects non-installable status
+    let withdrawn = crate::system::StrataShapeUpdate {
+        shape: "hy4".into(),
+        installed: "0.1.95".into(),
+        offered: "0.1.98".into(),
+        status: "none-for-this-pc".into(),
+        ..Default::default()
+    };
+    assert!(!withdrawn.outdated());
+
+    // M12/M13: centralized NemoChonk default KV & KV offload helpers
+    let nemo_m = crate::model_store::LlamaModel {
+        name: "NemoChonk-Compact".into(),
+        path: "NemoChonk-Compact.gguf".into(),
+        arch: "nemo-chonk".into(),
+        engine: "strata".into(),
+        ..Default::default()
+    };
+    assert_eq!(crate::model_store::strata_default_kv_tag(&nemo_m), "bf16");
+    assert!(!crate::model_store::strata_supports_kv_offload(&nemo_m));
+
+    // L1: Windows reserved export filename
+    let con_m = crate::model_store::LlamaModel {
+        name: "CON".into(),
+        path: hy_model.display().to_string(),
+        engine: "strata".into(),
+        ..Default::default()
+    };
+    let con_exp = crate::script::launch::export_model_to_script_with_strata_entry(
+        &td.join("exp_con"),
+        true,
+        "",
+        "",
+        &con_m,
+        None,
+    )
+    .unwrap();
+    let con_fname = con_exp.file_name().unwrap().to_string_lossy();
+    assert!(con_fname.contains("-m_CON.bat"), "{con_fname}");
+
+    let _ = std::fs::remove_dir_all(&td);
+}

@@ -431,24 +431,42 @@ fn prune_dead_active(inner: &RouterInner) {
     if inner.in_flight.load(Ordering::Relaxed) > 0 {
         return;
     }
+    let Ok(_guard) = inner.launch_lock.try_lock() else {
+        return;
+    };
+    if inner.in_flight.load(Ordering::SeqCst) > 0 {
+        return;
+    }
     let active_opt = inner
         .active
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|a| (a.model_name.clone(), a.port.clone()));
-    if let Some((model_name, port)) = active_opt {
+        .filter(|a| a.in_flight == 0)
+        .map(|a| (a.model_name.clone(), a.port.clone(), a.generation));
+    if let Some((model_name, port, generation)) = active_opt {
         let mkey = format!("m:{}", model_name);
         let listening = script::port_listening_fresh(&port);
         if !listening || !script::launch_pid_alive(&mkey) {
-            if !listening {
-                script::clear_port_api_key(&port);
+            if inner.in_flight.load(Ordering::SeqCst) > 0 {
+                return;
             }
-            let mut g = inner.active.lock().unwrap_or_else(|e| e.into_inner());
-            if g.as_ref()
-                .is_some_and(|a| a.port == port && a.model_name == model_name)
-            {
-                *g = None;
+            let cleared = {
+                let mut g = inner.active.lock().unwrap_or_else(|e| e.into_inner());
+                if g.as_ref().is_some_and(|a| {
+                    a.port == port
+                        && a.model_name == model_name
+                        && a.generation == generation
+                        && a.in_flight == 0
+                }) {
+                    *g = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared && !listening {
+                script::clear_port_api_key(&port);
             }
         }
     }
@@ -775,6 +793,21 @@ fn normalize_strata_request_body_for_model_with_shape(
                 "none" | "off" => {
                     obj.remove("reasoning_effort");
                     obj.remove("reasoning_budget");
+                    obj.remove("enable_thinking");
+                    let drop_kw = if let Some(kw) = obj
+                        .get_mut("chat_template_kwargs")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        if kw.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
+                            kw.remove("enable_thinking");
+                        }
+                        kw.is_empty()
+                    } else {
+                        false
+                    };
+                    if drop_kw {
+                        obj.remove("chat_template_kwargs");
+                    }
                     changed = true;
                     None
                 }
@@ -822,6 +855,27 @@ fn normalize_strata_request_body_for_model_with_shape(
                 );
                 changed = true;
             }
+            if shape == "nemochonk" {
+                if obj.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
+                    obj.remove("enable_thinking");
+                    changed = true;
+                }
+                let drop_kw = if let Some(kw) = obj
+                    .get_mut("chat_template_kwargs")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    if kw.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
+                        kw.remove("enable_thinking");
+                        changed = true;
+                    }
+                    kw.is_empty()
+                } else {
+                    false
+                };
+                if drop_kw {
+                    obj.remove("chat_template_kwargs");
+                }
+            }
         }
     } else {
         let disable_top = obj.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false);
@@ -836,6 +890,24 @@ fn normalize_strata_request_body_for_model_with_shape(
                 "nemochonk" => {
                     if obj.remove("reasoning_budget").is_some() {
                         changed = true;
+                    }
+                    if obj.remove("enable_thinking").is_some() {
+                        changed = true;
+                    }
+                    let drop_kw = if let Some(kw) = obj
+                        .get_mut("chat_template_kwargs")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        if kw.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
+                            kw.remove("enable_thinking");
+                            changed = true;
+                        }
+                        kw.is_empty()
+                    } else {
+                        false
+                    };
+                    if drop_kw {
+                        obj.remove("chat_template_kwargs");
                     }
                 }
                 "dsv41" | "hy4" => {
@@ -1150,7 +1222,7 @@ fn read_http_request_body(
         let _ = reader.stream.flush();
     }
     if head.is_chunked {
-        let raw_limit = (MAX_BODY_BYTES + MAX_HEADER_BYTES) as u64;
+        let raw_limit = (MAX_BODY_BYTES + MAX_HEADER_BYTES + MAX_CHUNK_COUNT * 16) as u64;
         let raw = std::io::Cursor::new(raw_body).chain(&mut reader).take(raw_limit);
         let mut chunked = ChunkedReader::new(raw);
         let mut decoded = Vec::new();

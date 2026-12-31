@@ -71,7 +71,7 @@ fn estimate_model_runtime_vram(
             let parallel = m.params.parallel.trim().parse::<u64>().unwrap_or(1).max(1);
             let kv_unified = !is_strata && m.params.kv_unified.trim().eq_ignore_ascii_case("on");
             let kv_tag = if is_strata && m.params.kv.trim().is_empty() {
-                "int8"
+                model_store::strata_default_kv_tag(m)
             } else {
                 m.params.kv.trim()
             };
@@ -1008,25 +1008,7 @@ impl App {
                         }
                         if set_kv_q4 {
                             entry.params.kv = "q4_0".to_string();
-                            let arch_l = entry.arch.trim().to_ascii_lowercase();
-                            let name_l = entry.name.trim().to_ascii_lowercase();
-                            let path_l = entry.path.trim().to_ascii_lowercase();
-                            let any_has = |k: &str| {
-                                arch_l.contains(k) || name_l.contains(k) || path_l.contains(k)
-                            };
-                            let is_qwen4 = strata_series.as_ref().is_some_and(|si| {
-                                si.component.eq_ignore_ascii_case("strata-q4-lite")
-                            }) || any_has("qwen4");
-                            let supports_kv_offload = !script::is_strata_file(&entry.path)
-                                && !is_qwen4
-                                && !(any_has("nemochonk")
-                                    || any_has("glimmer")
-                                    || any_has("dsv41")
-                                    || any_has("deepseek41")
-                                    || any_has("deepseek-v4.1")
-                                    || any_has("hy4")
-                                    || any_has("ling32")
-                                    || any_has("ling-3.2"));
+                            let supports_kv_offload = model_store::strata_supports_kv_offload(entry);
                             if is_strata
                                 && supports_kv_offload
                                 && entry.params.kv_offload.trim().is_empty()

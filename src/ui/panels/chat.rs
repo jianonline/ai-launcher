@@ -75,6 +75,7 @@ pub(crate) struct ChatPanelState {
     pub(crate) thinking_effort: String,
     pub(crate) system_prompt_draft: String,
     pub(crate) synced_session_id: Option<String>,
+    pub(crate) synced_model_key: Option<String>,
     pub(crate) script_reasoning_cache: std::collections::HashMap<PathBuf, ScriptReasoningCacheEntry>,
     pub(crate) renaming_session: Option<(String, String)>,
     pub(crate) rename_focus_id: Option<String>,
@@ -101,6 +102,7 @@ impl Default for ChatPanelState {
             thinking_effort: String::new(),
             system_prompt_draft: String::new(),
             synced_session_id: None,
+            synced_model_key: None,
             script_reasoning_cache: std::collections::HashMap::new(),
             renaming_session: None,
             rename_focus_id: None,
@@ -363,9 +365,16 @@ impl App {
             }
         }
 
-        // 同步系统提示词与思考强度草稿与当前选中会话一致
+        // 同步系统提示词与思考强度草稿与当前选中会话/模型一致（防止两个无会话模型切换时草稿串漏）
         let active_id_now = self.chat_ui.active_session_id.clone();
-        if self.chat_ui.synced_session_id != active_id_now {
+        let active_model_now = self
+            .chat_ui
+            .draft_model_key
+            .clone()
+            .or_else(|| self.chat_ui.filter_model_key.clone());
+        if self.chat_ui.synced_session_id != active_id_now
+            || self.chat_ui.synced_model_key != active_model_now
+        {
             if let Some(sess) = active_id_now.as_deref().and_then(|id| self.chat_store.get(id)) {
                 self.chat_ui.system_prompt_draft = sess.system_prompt.clone();
                 self.chat_ui.thinking_effort = sess.thinking_effort.clone();
@@ -374,6 +383,7 @@ impl App {
                 self.chat_ui.thinking_effort.clear();
             }
             self.chat_ui.synced_session_id = active_id_now;
+            self.chat_ui.synced_model_key = active_model_now;
         }
     }
 
@@ -720,7 +730,8 @@ impl App {
                         self.chat_ui.active_session_id = Some(sid.clone());
                         self.chat_ui.synced_session_id = Some(sid);
                         self.chat_ui.filter_model_key = Some(mk.clone());
-                        self.chat_ui.draft_model_key = Some(mk);
+                        self.chat_ui.draft_model_key = Some(mk.clone());
+                        self.chat_ui.synced_model_key = Some(mk);
                         self.chat_ui.renaming_session = None;
                     }
                 }
@@ -1528,6 +1539,7 @@ impl App {
                 }
                 self.chat_ui.active_session_id = next_sid.clone();
                 self.chat_ui.synced_session_id = next_sid;
+                self.chat_ui.synced_model_key = Some(pk);
             }
             if let Some(pr) = action_rebind_running {
                 if let Some(ref sid) = self.chat_ui.active_session_id {
@@ -1545,7 +1557,8 @@ impl App {
                     self.chat_ui.user_browsed_model = false;
                     self.chat_ui.last_auto_model_key = Some(pr.model_key.clone());
                     self.chat_ui.filter_model_key = Some(pr.model_key.clone());
-                    self.chat_ui.draft_model_key = Some(pr.model_key);
+                    self.chat_ui.draft_model_key = Some(pr.model_key.clone());
+                    self.chat_ui.synced_model_key = Some(pr.model_key);
                 }
             }
             if let Some(sk) = action_start_key {
@@ -2263,6 +2276,7 @@ impl App {
                     };
                     self.chat_ui.filter_model_key = Some(target.model_key.clone());
                     self.chat_ui.draft_model_key = Some(target.model_key.clone());
+                    self.chat_ui.synced_model_key = Some(target.model_key.clone());
                     self.chat_ui.synced_session_id = Some(sid.clone());
                     let now_ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
